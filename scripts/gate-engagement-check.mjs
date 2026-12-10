@@ -167,7 +167,10 @@ async function probe(base, method, p, withBody = false, timeoutMs = 8000, ua = n
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const r = await fetch(`${base}${p}`, { ...init, headers: ua ? { ...(init.headers || {}), "User-Agent": ua } : init.headers, signal: AbortSignal.timeout(timeoutMs) });
-      const hasReceipt = r.headers.has("x-byte-attestation");
+      // Either stamp on an UNPAID response is a leak: the classical receipt or
+      // the hybrid post-quantum one (X-BYTE-Attestation-PQ).
+      const hasReceipt =
+        r.headers.has("x-byte-attestation") || r.headers.has("x-byte-attestation-pq");
       let bodySample = "";
       try {
         bodySample = (await r.text()).slice(0, 200);
@@ -202,7 +205,7 @@ function assertPaidClosed(label, res) {
   }
   const { status, hasReceipt, bodySample } = res;
   if (status === 200 || hasReceipt) {
-    fail(`LEAK: ${label} returned ${status} UNPAID${hasReceipt ? " WITH X-BYTE-Attestation" : ""} — body: ${bodySample}`);
+    fail(`LEAK: ${label} returned ${status} UNPAID${hasReceipt ? " WITH an X-BYTE-Attestation(-PQ) stamp" : ""} — body: ${bodySample}`);
     return false;
   }
   if (status === 402 || status === 503 || status === 404) {
@@ -483,6 +486,8 @@ async function main() {
         REGIME_SIGNAL_URL: process.env.REGIME_SIGNAL_URL || "http://127.0.0.1:8102",
         // No attestation key → no receipt header could ride any response.
         GATEWAY_ATTESTATION_KEY: "",
+        // …and no PQ key either (an inherited one must not ride into the probe).
+        GATEWAY_ATTESTATION_PQ_KEY_FILE: "",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });

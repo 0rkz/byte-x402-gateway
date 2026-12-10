@@ -37,6 +37,14 @@
 
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
+import {
+  PQ_HEADER,
+  encodePqHeader,
+  pqConfigured,
+  pqSigningOk,
+  signPqStamp,
+  type PqAttestation,
+} from "./attestation-pq.js";
 
 // ── domain (BYTE Library PayloadAttestation — DEPLOY_REVIEW §3) ──────────────
 // name is consensus-critical — NEVER rename or env-override it.
@@ -83,7 +91,7 @@ export function ttlForFeed(feed?: string): number {
   return ATTESTATION_TTL_S;
 }
 
-const TYPES = {
+export const TYPES = {
   PayloadAttestation: [
     { name: "publisher", type: "address" },
     { name: "payloadHash", type: "bytes32" },
@@ -214,8 +222,40 @@ export async function sendAttestedRaw(
     });
     return;
   }
+  // Hybrid PQ stamp (attestation-pq.ts). A CONFIGURED-but-unusable PQ key
+  // refuses with 503, same posture as the missing classical key above: a buyer
+  // who pins the PQ key must never get a response silently missing it.
+  if (pqConfigured() && !pqSigningOk()) {
+    refusePq(res);
+    return;
+  }
   const att = await signCanonicalBytes(new TextEncoder().encode(body), opts);
+  let pq: PqAttestation | null = null;
+  if (att) {
+    try {
+      // Same fields, same deadline, same domain as the classical signature.
+      pq = signPqStamp({ ...att, types: TYPES });
+    } catch {
+      refusePq(res);
+      return;
+    }
+  }
   res.type("application/json");
   if (att) res.setHeader("X-BYTE-Attestation", JSON.stringify(att));
+  if (att && pq) res.setHeader(PQ_HEADER, encodePqHeader(pq));
   res.send(body);
+}
+
+function refusePq(res: import("express").Response): void {
+  console.error(
+    "[x402-gateway] FAIL CLOSED: GATEWAY_ATTESTATION_PQ_KEY_FILE is set but the PQ key " +
+      "cannot sign — refusing to serve a paid response without its X-BYTE-Attestation-PQ stamp",
+  );
+  res.status(503).json({
+    error: "attestation_pq_unavailable",
+    detail:
+      "This gateway is configured to add a post-quantum (ML-DSA-65) signature to every paid " +
+      "response, but that key cannot sign right now. Refusing to serve the response without " +
+      "it rather than degrade silently. No payment is settled for a refused request.",
+  });
 }

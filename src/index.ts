@@ -33,6 +33,7 @@ import {
   attesterAddress,
   attestationDomain,
 } from "./lib/attestation.js";
+import { pqConfigured, pqSigningOk, pqPublicInfo } from "./lib/attestation-pq.js";
 import { logDelivery } from "./lib/delivery-log.js";
 import { emitFromSettleContext, warnIfHmacSecretMissing } from "./lib/receipt-emitter.js";
 
@@ -173,7 +174,7 @@ app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader(
     "Access-Control-Expose-Headers",
-    "X-BYTE-Attestation, X-BYTE-Disclaimer-Category, PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Content-Length",
+    "X-BYTE-Attestation, X-BYTE-Attestation-PQ, X-BYTE-Disclaimer-Category, PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Content-Length",
   );
   if (req.method === "OPTIONS") {
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD");
@@ -1232,6 +1233,24 @@ const ORACLE_SIGNERS: Record<string, string> = Object.fromEntries(
   ).filter((entry): entry is [string, string] => Boolean(entry[1])),
 );
 
+function pqReceiptBlock() {
+  const info = pqPublicInfo();
+  if (!info) return undefined;
+  return {
+    header: "X-BYTE-Attestation-PQ",
+    alg: "ML-DSA-65",
+    kid: info.kid,
+    publicKey: info.publicKey,
+    publicKeyEncoding: "base64url, raw 1952-byte ML-DSA-65 public key (FIPS 204)",
+    message:
+      'M = utf8("BYTE-Attestation-PQ/v1") || 0x00 || hashTypedData(domain, {PayloadAttestation}, message) — ' +
+      "the same 32-byte EIP-712 digest the attester signs",
+    verify:
+      "the X-BYTE-Attestation checks above AND header.kid === base64url(sha256(publicKey))[0:22] AND " +
+      "ML-DSA-65.verify(publicKey, M, base64url-decode(header.sig)) with an empty context",
+  };
+}
+
 function attestationReceiptBlock() {
   if (!attestationEnabled()) return undefined;
   return {
@@ -1258,6 +1277,10 @@ function attestationReceiptBlock() {
     verify:
       "keccak256(responseBody) === payloadHash AND " +
       "recoverTypedDataAddress(domain, {PayloadAttestation}, message, signature) === attester",
+    // Hybrid post-quantum stamp (lib/attestation-pq.ts). Present only when a PQ
+    // key is configured and usable. The public key is published HERE, out of
+    // band — never per response — so a buyer pins it like `attester`.
+    pq: pqReceiptBlock(),
     anchorNote:
       "domain.chainId 421614 = Arbitrum Sepolia, a TESTNET — it is a FROZEN signing " +
       "namespace for EIP-712 signature recovery, NOT a settlement rail. Payments settle " +
@@ -1574,10 +1597,14 @@ app.get("/favicon.ico", (_req, res) => {
  * balancer pull those out of rotation as well. Read the body, not just the code.
  */
 app.get("/health", (_req, res) => {
-  const signingOk = attestationEnabled();
+  // A configured-but-unusable PQ key also refuses every paid route (503), so
+  // it degrades health the same way. pq_signing_ok is null when PQ is off.
+  const pqOk = pqConfigured() ? pqSigningOk() : null;
+  const signingOk = attestationEnabled() && pqOk !== false;
   res.json({
     status: signingOk ? "ok" : "degraded",
     signing_ok: signingOk,
+    pq_signing_ok: pqOk,
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
   });
