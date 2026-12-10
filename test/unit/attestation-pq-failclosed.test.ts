@@ -12,8 +12,11 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { generatePrivateKey } from "viem/accounts";
 
-const DEV_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+// A fresh random classical key per run (SEC C1): the tests only compare
+// addresses recovered from it, so no private-key literal lives in the repo.
+const DEV_KEY = generatePrivateKey();
 const dir = mkdtempSync(join(tmpdir(), "gw-pq-bad-"));
 let att: typeof import("../../src/lib/attestation.js");
 let pqm: typeof import("../../src/lib/attestation-pq.js");
