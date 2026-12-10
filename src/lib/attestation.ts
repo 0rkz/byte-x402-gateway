@@ -254,7 +254,7 @@ function refusePq(res: import("express").Response): void {
   res.status(503).json({
     error: "attestation_pq_unavailable",
     detail:
-      "This gateway is configured to add a post-quantum (ML-DSA-65) signature to every paid " +
+      "This gateway is configured to add a post-quantum (ML-DSA-65) signature to this " +
       "response, but that key cannot sign right now. Refusing to serve the response without " +
       "it rather than degrade silently. No payment is settled for a refused request.",
   });
