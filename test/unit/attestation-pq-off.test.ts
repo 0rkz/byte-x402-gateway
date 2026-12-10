@@ -1,7 +1,9 @@
 /**
  * Hybrid post-quantum stamp — PQ key NOT configured (today's production
- * state). Responses must be exactly as before: classical receipt only, no PQ
- * header, no PQ publication. Runs on Node 20 too (no ML-DSA call is made),
+ * state). sendAttestedRaw must send the classical receipt only: no PQ header,
+ * the body unchanged, and no PQ publication. (Outside this file, the CORS
+ * expose list still names the PQ header and /health carries
+ * pq_signing_ok:null.) Runs on Node 20 too (no ML-DSA call is made),
  * which is the "safe on the live runtime" check. Own process, env set before
  * import.
  */

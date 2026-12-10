@@ -15,9 +15,13 @@
  * (x402.json / agent.json `receipt.pq`) and pinned by the buyer.
  *
  * OPT-IN, FAIL CLOSED. Enabled only when GATEWAY_ATTESTATION_PQ_KEY_FILE names a
- * PKCS#8 PEM ML-DSA-65 private key. Unset → no PQ header, responses exactly as
- * before (safe on the Node 20 runtime). Set but unusable (unreadable file, not
- * ML-DSA-65, or a Node without ML-DSA — needs >= 24.6.0) → sendAttestedRaw
+ * PKCS#8 PEM ML-DSA-65 private key. Unset → sendAttestedRaw sets no PQ header,
+ * the classical X-BYTE-Attestation header and the body it signs are unchanged,
+ * and no receipt.pq is published. Two things still show with it unset: the
+ * CORS Access-Control-Expose-Headers list (index.ts) always names
+ * X-BYTE-Attestation-PQ, and /health carries pq_signing_ok:null. Unset is safe
+ * on the Node 20 runtime. Set but unusable (unreadable file, not ML-DSA-65, or
+ * a Node without ML-DSA raw key export — needs >= 24.15.0) → sendAttestedRaw
  * refuses paid responses with 503, the same posture as a missing classical key:
  * a configured PQ stamp is never silently dropped.
  *
@@ -113,13 +117,23 @@ export function loadPqKeyFromPem(pem: string): LoadedPqKey {
   } catch (err) {
     throw new Error(
       `could not load the ML-DSA-65 private key (${err instanceof Error ? err.message : String(err)}); ` +
-        `ML-DSA signing needs Node >= 24.6.0, this is Node ${process.versions.node}`,
+        `ML-DSA signing needs Node >= 24.15.0, this is Node ${process.versions.node}`,
     );
   }
   if (key.type !== "private" || key.asymmetricKeyType !== "ml-dsa-65") {
     throw new Error(`expected an ml-dsa-65 private key, got ${key.type}/${String(key.asymmetricKeyType)}`);
   }
-  const publicKey = new Uint8Array(createPublicKey(key).export({ format: "raw-public" }));
+  // The raw-public export format arrived in Node 24.15.0 (ML-DSA itself in
+  // 24.6.0), so name the floor here instead of surfacing a bare TypeError.
+  let publicKey: Uint8Array;
+  try {
+    publicKey = new Uint8Array(createPublicKey(key).export({ format: "raw-public" }));
+  } catch (err) {
+    throw new Error(
+      `could not export the ML-DSA-65 public key (${err instanceof Error ? err.message : String(err)}); ` +
+        `ML-DSA signing needs Node >= 24.15.0, this is Node ${process.versions.node}`,
+    );
+  }
   if (publicKey.length !== ML_DSA_65_PUBLIC_KEY_BYTES) {
     throw new Error(`unexpected ML-DSA-65 public key length ${publicKey.length}`);
   }

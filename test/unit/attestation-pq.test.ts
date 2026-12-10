@@ -4,8 +4,9 @@
  * Every test file runs in its own process under `node --test`, and the keys
  * are read once at module load, so the env is set BEFORE the modules are
  * imported (dynamic import in before()). Test keys only: the ML-DSA key is
- * generated per run into a temp dir and removed; the secp256k1 key is the
- * well-known dev key. Needs Node >= 24.6 (node:crypto ML-DSA).
+ * generated per run into a temp dir and removed; the secp256k1 key is
+ * generated per run in-process. Needs Node >= 24.15.0 (node:crypto ML-DSA and
+ * its raw-public key export).
  */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
