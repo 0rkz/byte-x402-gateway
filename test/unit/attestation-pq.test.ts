@@ -139,3 +139,27 @@ test("CORS exposes the PQ header to browsers (source pin)", () => {
   assert.match(src, /Access-Control-Expose-Headers",\s*\n?\s*"X-BYTE-Attestation, X-BYTE-Attestation-PQ,/);
   assert.match(src, /pq: pqReceiptBlock\(\)/);
 });
+
+test("a request-time signing failure flags /health, does NOT latch, and the next request signs", async () => {
+  assert.equal(pqm.pqLastSignFailed(), false, "earlier paid responses signed");
+  // The key is loaded; malformed fields make signPqWith throw inside signPqStamp.
+  assert.throws(() => pqm.signPqStamp({} as never));
+  assert.equal(pqm.pqLastSignFailed(), true, "/health must see the failure");
+  assert.equal(pqm.pqSigningOk(), true, "load-time state unchanged, so the pre-check still lets requests try");
+
+  const { res, out } = mockRes();
+  const body = JSON.stringify({ feed: "pq-test", after: "failure" });
+  await att.sendAttestedRaw(res, body);
+  assert.equal(out.status, 200, "one failure must not 503 every later request");
+  assert.ok(out.headers["X-BYTE-Attestation"]);
+  assert.ok(out.headers["X-BYTE-Attestation-PQ"]);
+  assert.equal(pqm.pqLastSignFailed(), false, "a successful signature clears the flag");
+});
+
+test("health reads the request-time flag; the signing catch logs its error (source pins)", () => {
+  const idx = readFileSync(join(__dirname, "..", "..", "src", "index.ts"), "utf8");
+  assert.match(idx, /const pqOk = pqConfigured\(\) \? pqSigningOk\(\) && !pqLastSignFailed\(\) : null;/);
+  const a = readFileSync(join(__dirname, "..", "..", "src", "lib", "attestation.ts"), "utf8");
+  assert.match(a, /\} catch \(err\) \{[\s\S]{0,200}refusePq\(res, err instanceof Error \? err\.message : String\(err\)\);/);
+  assert.match(a, /if \(pqConfigured\(\) && !pqSigningOk\(\)\) \{/, "pre-check stays on load-time state");
+});

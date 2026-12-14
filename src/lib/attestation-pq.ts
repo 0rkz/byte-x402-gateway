@@ -19,11 +19,14 @@
  * the classical X-BYTE-Attestation header and the body it signs are unchanged,
  * and no receipt.pq is published. Two things still show with it unset: the
  * CORS Access-Control-Expose-Headers list (index.ts) always names
- * X-BYTE-Attestation-PQ, and /health carries pq_signing_ok:null. Unset is safe
- * on the Node 20 runtime. Set but unusable (unreadable file, not ML-DSA-65, or
+ * X-BYTE-Attestation-PQ, and /health carries pq_signing_ok:null. Unset makes no
+ * ML-DSA call, so that path does not need the signing floor (Node >= 24.15.0,
+ * package.json engines). Set but unusable (unreadable file, not ML-DSA-65, or
  * a Node without ML-DSA raw key export — needs >= 24.15.0) → sendAttestedRaw
  * refuses paid responses with 503, the same posture as a missing classical key:
- * a configured PQ stamp is never silently dropped.
+ * a configured PQ stamp is never silently dropped. A key that loaded but fails
+ * to sign at request time refuses that request the same way, and /health shows
+ * pq_signing_ok:false until a later paid response signs again.
  *
  * Signing uses node:crypto (OpenSSL). The verifier side (@noble/post-quantum)
  * has no independent audit yet; that is one reason this is a hybrid and never
@@ -108,6 +111,16 @@ type PqState =
   | { configured: true; loaded: LoadedPqKey }
   | { configured: true; loaded: null; error: string };
 
+/** "; ML-DSA signing needs Node >= 24.15.0, this is Node X" when `version` is
+ *  below that floor, else "". A bad key file on a new enough Node must not be
+ *  blamed on the Node version. Numeric compare: "24.9.0" is below "24.15.0".
+ *  Exported for tests. */
+export function nodeFloorHint(version: string = process.versions.node): string {
+  const [major = 0, minor = 0] = version.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const below = major < 24 || (major === 24 && minor < 15);
+  return below ? `; ML-DSA signing needs Node >= 24.15.0, this is Node ${version}` : "";
+}
+
 /** Load an ML-DSA-65 private key from a PKCS#8 PEM string. Throws on anything
  *  that is not a usable ML-DSA-65 private key on this Node. */
 export function loadPqKeyFromPem(pem: string): LoadedPqKey {
@@ -116,8 +129,8 @@ export function loadPqKeyFromPem(pem: string): LoadedPqKey {
     key = createPrivateKey(pem);
   } catch (err) {
     throw new Error(
-      `could not load the ML-DSA-65 private key (${err instanceof Error ? err.message : String(err)}); ` +
-        `ML-DSA signing needs Node >= 24.15.0, this is Node ${process.versions.node}`,
+      `could not load the ML-DSA-65 private key (${err instanceof Error ? err.message : String(err)})` +
+        nodeFloorHint(),
     );
   }
   if (key.type !== "private" || key.asymmetricKeyType !== "ml-dsa-65") {
@@ -130,8 +143,8 @@ export function loadPqKeyFromPem(pem: string): LoadedPqKey {
     publicKey = new Uint8Array(createPublicKey(key).export({ format: "raw-public" }));
   } catch (err) {
     throw new Error(
-      `could not export the ML-DSA-65 public key (${err instanceof Error ? err.message : String(err)}); ` +
-        `ML-DSA signing needs Node >= 24.15.0, this is Node ${process.versions.node}`,
+      `could not export the ML-DSA-65 public key (${err instanceof Error ? err.message : String(err)})` +
+        nodeFloorHint(),
     );
   }
   if (publicKey.length !== ML_DSA_65_PUBLIC_KEY_BYTES) {
@@ -164,9 +177,20 @@ export function pqConfigured(): boolean {
   return state.configured;
 }
 
-/** True when a PQ key is configured AND usable. */
+/** True when a PQ key is configured AND loaded at startup. Load-time state
+ *  only: sendAttestedRaw's pre-check uses it, so a request-time failure never
+ *  stops later requests from trying to sign (see pqLastSignFailed). */
 export function pqSigningOk(): boolean {
   return state.configured && state.loaded !== null;
+}
+
+// Set when the configured key throws while signing a request, cleared by the
+// next successful signature. Feeds /health only; never the refusal pre-check.
+let lastSignFailed = false;
+
+/** True when the most recent request-time PQ signature failed. */
+export function pqLastSignFailed(): boolean {
+  return lastSignFailed;
 }
 
 /** The public half to publish out of band, or null when PQ is off/broken. */
@@ -189,5 +213,12 @@ export function signPqWith(loaded: LoadedPqKey, fields: StampFields): PqAttestat
 export function signPqStamp(fields: StampFields): PqAttestation | null {
   if (!state.configured) return null;
   if (!state.loaded) throw new Error(`PQ key configured but unusable: ${state.error}`);
-  return signPqWith(state.loaded, fields);
+  try {
+    const stamp = signPqWith(state.loaded, fields);
+    lastSignFailed = false;
+    return stamp;
+  } catch (err) {
+    lastSignFailed = true;
+    throw err;
+  }
 }

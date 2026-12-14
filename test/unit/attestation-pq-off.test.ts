@@ -3,9 +3,9 @@
  * state). sendAttestedRaw must send the classical receipt only: no PQ header,
  * the body unchanged, and no PQ publication. (Outside this file, the CORS
  * expose list still names the PQ header and /health carries
- * pq_signing_ok:null.) Runs on Node 20 too (no ML-DSA call is made),
- * which is the "safe on the live runtime" check. Own process, env set before
- * import.
+ * pq_signing_ok:null.) No ML-DSA call is made on this path, so this file also
+ * passes below the Node >= 24.15.0 signing floor; that checks the off path
+ * does not depend on it. Own process, env set before import.
  */
 import { test, before } from "node:test";
 import assert from "node:assert/strict";

@@ -235,8 +235,10 @@ export async function sendAttestedRaw(
     try {
       // Same fields, same deadline, same domain as the classical signature.
       pq = signPqStamp({ ...att, types: TYPES });
-    } catch {
-      refusePq(res);
+    } catch (err) {
+      // The key loaded but this signature failed: log why (error message only,
+      // no key material). signPqStamp has flagged it for /health.
+      refusePq(res, err instanceof Error ? err.message : String(err));
       return;
     }
   }
@@ -246,10 +248,18 @@ export async function sendAttestedRaw(
   res.send(body);
 }
 
-function refusePq(res: import("express").Response): void {
+/** 503 for a paid response that cannot carry its configured PQ stamp. With
+ *  `signError` the key loaded but signing this request failed; without it the
+ *  key did not load at startup (the FAIL CLOSED startup line has the reason).
+ *  The log line differs between the two; the 503 body is the same. */
+function refusePq(res: import("express").Response, signError?: string): void {
   console.error(
-    "[x402-gateway] FAIL CLOSED: GATEWAY_ATTESTATION_PQ_KEY_FILE is set but the PQ key " +
-      "cannot sign — refusing to serve a paid response without its X-BYTE-Attestation-PQ stamp",
+    signError === undefined
+      ? "[x402-gateway] FAIL CLOSED: GATEWAY_ATTESTATION_PQ_KEY_FILE is set but the PQ key " +
+          "did not load at startup (see the FAIL CLOSED startup line) — refusing to serve a " +
+          "paid response without its X-BYTE-Attestation-PQ stamp"
+      : `[x402-gateway] FAIL CLOSED: PQ signing failed at request time (${signError}) — ` +
+          "refusing to serve a paid response without its X-BYTE-Attestation-PQ stamp",
   );
   res.status(503).json({
     error: "attestation_pq_unavailable",

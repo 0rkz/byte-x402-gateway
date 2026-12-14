@@ -33,7 +33,7 @@ import {
   attesterAddress,
   attestationDomain,
 } from "./lib/attestation.js";
-import { pqConfigured, pqSigningOk, pqPublicInfo } from "./lib/attestation-pq.js";
+import { pqConfigured, pqSigningOk, pqLastSignFailed, pqPublicInfo } from "./lib/attestation-pq.js";
 import { logDelivery } from "./lib/delivery-log.js";
 import { emitFromSettleContext, warnIfHmacSecretMissing } from "./lib/receipt-emitter.js";
 
@@ -1598,8 +1598,9 @@ app.get("/favicon.ico", (_req, res) => {
  */
 app.get("/health", (_req, res) => {
   // A configured-but-unusable PQ key also refuses every paid route (503), so
-  // it degrades health the same way. pq_signing_ok is null when PQ is off.
-  const pqOk = pqConfigured() ? pqSigningOk() : null;
+  // it degrades health the same way, as does a key that loaded but failed on
+  // its most recent request-time signature. pq_signing_ok is null when PQ is off.
+  const pqOk = pqConfigured() ? pqSigningOk() && !pqLastSignFailed() : null;
   const signingOk = attestationEnabled() && pqOk !== false;
   res.json({
     status: signingOk ? "ok" : "degraded",
