@@ -30,7 +30,21 @@ import {
   WEATHER_ALERTS_COVERAGE_BOXES,
   WEATHER_ALERTS_RETRYABLE_503,
   weatherAlertsErrorStatus,
+  WEATHER_ALERTS_UPSTREAM_ERROR,
+  WEATHER_ALERTS_PAID_LIMIT_PER_MIN,
+  weatherAlertsRefusalCode,
+  weatherAlertsAnswerProblem,
+  weatherAlertsQueryGuard,
+  weatherAlertsPaidLimiterOptions,
 } from "../../src/lib/weather-alerts.js";
+import { challengeOutputExample, PAYMENT_CHALLENGE_OUTPUT_EXAMPLE } from "../../src/lib/openapi.js";
+import { normalizeGatePath } from "../../src/lib/receipt-emitter.js";
+import express from "express";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import { declareDiscoveryExtension } from "@x402/extensions/bazaar";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import { request as httpRequest } from "node:http";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const upstreamRoot = process.env.BYTE_UPSTREAM_ROOT ?? resolve(repoRoot, "..");
@@ -157,18 +171,25 @@ test("index.ts: the handler forwards the BODY (never URL params), byte-for-byte,
   assert.match(h, /body: JSON\.stringify\(body\)/);
   assert.doesNotMatch(h, /req\.query|originalUrl|req\.params/);
   assert.match(h, /await sendAttestedRaw\(res, text\)/);
-  assert.match(h, /if \(upstream\.ok\) \{\s*await sendAttestedRaw\(res, text\);\s*\} else \{/);
-  assert.match(h, /res\.status\(weatherAlertsErrorStatus\(upstream\.status, detail\)\)\.json\(/);
-  // The only res.status calls are the mapped error and the proxy-failure 502.
-  assert.deepEqual([...h.matchAll(/res\.status\(([^)]*\)?)\)/g)].map((m) => m[1]).sort(), ["502", "weatherAlertsErrorStatus(upstream.status, detail)"]);
-  // ALLOWLIST (fix plan 56743ee5, F3 / FD pass 3 G3e-g): `res` appears only in
-  // these four forms, each exactly once. Anything else (res.json, res.jsonp,
-  // res.type().send, res.set().json, res.status(422)...) could answer 2xx or the
-  // wrong status, and a 2xx SETTLES the payment for a refusal.
+  // Fix round 6 (REV4 #4, SEC F6-1): the 2xx path serves only an answer that
+  // passed weatherAlertsAnswerProblem against the PUBLISHED signer.
+  assert.match(h, /const problem = upstream\.ok \? weatherAlertsAnswerProblem\(text, ORACLE_SIGNERS\["weather-alerts"\]\) : null;/);
+  assert.match(h, /if \(upstream\.ok && problem === null\) \{\s*await sendAttestedRaw\(res, text\);\s*\} else if \(problem !== null\) \{/);
+  // REV4 #2: the relayed refusal carries the upstream code as `error`, no detail.
+  assert.match(h, /res\.status\(weatherAlertsErrorStatus\(upstream\.status, code\)\)\.json\(\{ error: code \}\);/);
+  assert.doesNotMatch(h, /safeUpstreamDetail/);
+  // The only res.status calls: the refused-answer 502, the mapped error, the proxy-failure 502.
+  assert.deepEqual([...h.matchAll(/res\.status\(([^)]*\)?)\)/g)].map((m) => m[1]).sort(), ["502", "502", "weatherAlertsErrorStatus(upstream.status, code)"]);
+  // ALLOWLIST (fix plan 56743ee5, F3 / FD pass 3 G3e-g; fix round 6 adds the
+  // refused-answer 502): `res` appears only in these forms, each exactly once.
+  // Anything else (res.json, res.jsonp, res.type().send, res.set().json,
+  // res.status(422)...) could answer 2xx or the wrong status, and a 2xx SETTLES
+  // the payment for a refusal. Longest 502 form first: the loop removes in order.
   const allowed = [
     "async (req, res) =>",
     "await sendAttestedRaw(res, text);",
-    "res.status(weatherAlertsErrorStatus(upstream.status, detail)).json({",
+    'res.status(502).json({ error: "upstream_invalid_answer" });',
+    "res.status(weatherAlertsErrorStatus(upstream.status, code)).json({ error: code });",
     "res.status(502).json({",
   ];
   // Run on the RAW source slice, comments included (FD fix-line pass 1, LOW-1):
@@ -248,7 +269,7 @@ test("upstream: default port matches the gateway fallback URL (8103)", { skip: u
 test("error status mapping: never < 400 (a refusal must cancel settlement); retryable 503s stay 503", () => {
   for (const code of WEATHER_ALERTS_RETRYABLE_503) assert.equal(weatherAlertsErrorStatus(503, code), 503, code);
   assert.equal(weatherAlertsErrorStatus(503, "signing_unavailable"), 502);
-  assert.equal(weatherAlertsErrorStatus(503, "upstream error"), 502);
+  assert.equal(weatherAlertsErrorStatus(503, WEATHER_ALERTS_UPSTREAM_ERROR), 502);
   assert.equal(weatherAlertsErrorStatus(500, "internal_error"), 502);
   assert.equal(weatherAlertsErrorStatus(400, "invalid_request"), 400);
   assert.equal(weatherAlertsErrorStatus(400, "out_of_coverage"), 400);
@@ -281,4 +302,218 @@ test("pre-check truncates before the box test (FD pass 2, G14)", () => {
   // to 4 decimals — the same point the upstream asks NWS for.
   assert.equal(weatherAlertsPreCheck({ lat: 49.60009, lon: -95 }), null);
   assert.equal(weatherAlertsPreCheck({ lat: 49.6001, lon: -95 })?.error, "out_of_coverage");
+});
+
+// ── fix round 6 (REV4 review of PR #10; plan c3267c65; SEC 974414a6 F6-1..3) ─
+
+/** Start an express app on an ephemeral loopback port, run fn, close it. */
+async function withApp(mount: (app: express.Express) => void, fn: (base: string) => Promise<void>): Promise<void> {
+  const app = express();
+  mount(app);
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  try {
+    await fn(`http://127.0.0.1:${port}`);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+/** POST with the path sent exactly as given (no URL normalization by the client). */
+function rawPost(base: string, path: string): Promise<{ status: number; headers: Record<string, unknown>; body: string }> {
+  const { hostname, port } = new URL(base);
+  return new Promise((resolveP, reject) => {
+    const req = httpRequest({ hostname, port, path, method: "POST", headers: { "content-type": "application/json" } }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => (body += c));
+      res.on("end", () => resolveP({ status: res.statusCode ?? 0, headers: res.headers, body }));
+    });
+    req.on("error", reject);
+    req.end("{}");
+  });
+}
+
+/** Stand-in for the x402 payment gate: counts calls (each would be a verify),
+ *  402s an unpaid request with a PAYMENT-REQUIRED header, else passes on. */
+function stubPaymentGate(counter: { verify: number }) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    counter.verify += 1;
+    if (!req.headers["payment-signature"] && !req.headers["x-payment"]) {
+      res.setHeader("PAYMENT-REQUIRED", "challenge");
+      return res.status(402).json({});
+    }
+    return next();
+  };
+}
+
+// A body shaped exactly like alerts_geo.py query(): {answer, attestation}, with
+// the keys _sign_answer() returns (pinned against the upstream source below).
+const SIGNER = "0x1111111111111111111111111111111111111111";
+const goodAnswer = (signer = SIGNER, feed = "weather-alerts") =>
+  JSON.stringify({
+    answer: { feed, v: 1, point: { lat: 25.7617, lon: -80.1918, grid: "MFL/110,50" }, alerts: { count: 0, items: [] } },
+    attestation: {
+      payloadHash: "0x" + "ab".repeat(32),
+      payloadLength: 120,
+      deadline: 1_900_000_000,
+      signer,
+      signature: "0x" + "cd".repeat(65),
+      domain: { name: "BYTE Library", version: "1", chainId: 421614 },
+    },
+  });
+
+test("REV4 #4 / SEC F6-1: only a weather-alerts answer signed by the configured signer may be served", () => {
+  assert.equal(weatherAlertsAnswerProblem(goodAnswer(), SIGNER), null);
+  assert.equal(weatherAlertsAnswerProblem(goodAnswer(SIGNER.toUpperCase().replace("0X", "0x")), SIGNER), null, "case-insensitive");
+  assert.equal(weatherAlertsAnswerProblem("", SIGNER), "not_json", "empty 200");
+  assert.equal(weatherAlertsAnswerProblem("<html>ok</html>", SIGNER), "not_json");
+  assert.equal(weatherAlertsAnswerProblem("null", SIGNER), "not_an_object");
+  assert.equal(weatherAlertsAnswerProblem("[]", SIGNER), "not_an_object");
+  assert.equal(weatherAlertsAnswerProblem("{}", SIGNER), "no_answer");
+  assert.equal(weatherAlertsAnswerProblem(goodAnswer(SIGNER, "weather"), SIGNER), "wrong_feed", "a foreign service on 8103");
+  const noAtt = JSON.parse(goodAnswer());
+  delete noAtt.attestation;
+  assert.equal(weatherAlertsAnswerProblem(JSON.stringify(noAtt), SIGNER), "no_attestation");
+  const noSig = JSON.parse(goodAnswer());
+  noSig.attestation.signature = "";
+  assert.equal(weatherAlertsAnswerProblem(JSON.stringify(noSig), SIGNER), "no_signature");
+  const noSigner = JSON.parse(goodAnswer());
+  delete noSigner.attestation.signer;
+  assert.equal(weatherAlertsAnswerProblem(JSON.stringify(noSigner), SIGNER), "no_signer");
+  assert.equal(weatherAlertsAnswerProblem(goodAnswer("0x2222222222222222222222222222222222222222"), SIGNER), "signer_mismatch");
+  // F6-1: the comparison is mandatory — no configured signer means refuse.
+  assert.equal(weatherAlertsAnswerProblem(goodAnswer(), undefined), "signer_not_configured");
+  assert.equal(weatherAlertsAnswerProblem(goodAnswer(), ""), "signer_not_configured");
+});
+
+test("upstream: the answer/attestation keys the gateway checks are the ones alerts_geo.py emits", { skip: upstreamSkip }, () => {
+  const src = readFileSync(upstreamFile, "utf8");
+  assert.match(src, /"feed": "weather-alerts"/, "answer.feed");
+  assert.match(src, /resp = \{"answer": ans\}/, "answer key");
+  assert.match(src, /resp\["attestation"\] = _sign_answer\(/, "attestation key");
+  const fn = src.slice(src.indexOf("def _sign_answer("));
+  assert.match(fn, /"signer": to_cs\(publisher_address\), "signature": signature/, "_sign_answer returns signer + signature");
+});
+
+test("REV4 #2: a relayed refusal carries the upstream's own code as `error`, never free text", () => {
+  assert.equal(weatherAlertsRefusalCode('{"error":"invalid_request","detail":"hours must be an integer in [1, 48]"}'), "invalid_request");
+  assert.equal(weatherAlertsRefusalCode('{"error":"out_of_coverage"}'), "out_of_coverage");
+  assert.equal(weatherAlertsRefusalCode('{"error":"no_nws_grid","detail":"x"}'), "no_nws_grid");
+  for (const bad of ['{"error":"Upstream Error"}', '{"error":"a b"}', `{"error":"${"a".repeat(65)}"}`, '{"detail":"invalid_request"}', '{"error":7}', "[]", "null", "<html>", ""]) {
+    assert.equal(weatherAlertsRefusalCode(bad), WEATHER_ALERTS_UPSTREAM_ERROR, bad);
+  }
+  // Retryable 503s still map through the relayed code.
+  assert.equal(weatherAlertsErrorStatus(503, weatherAlertsRefusalCode('{"error":"upstream_busy"}')), 503);
+  assert.equal(weatherAlertsErrorStatus(503, weatherAlertsRefusalCode("<html>")), 502);
+});
+
+test("SEC F6-2: the normalizer the tests use is byte-identical to the payment gate's own", () => {
+  const body = (src: string, at: number) => src.slice(at, src.indexOf("\n}\n", at) + 2);
+  const gate = body(indexSrc, indexSrc.indexOf("function normalizeGatePath("));
+  const em = readFileSync(resolve(repoRoot, "src/lib/receipt-emitter.ts"), "utf8");
+  const twin = body(em, em.indexOf("export function normalizeGatePath(")).replace(/^export /, "");
+  assert.ok(gate.length > 50);
+  assert.equal(twin, gate);
+});
+
+test("REV4 #6 / SEC F6-2: any raw '?' on the weather-alerts route → 400 before the payment gate, every spelling", async () => {
+  const counter = { verify: 0 };
+  await withApp(
+    (app) => {
+      app.use(weatherAlertsQueryGuard(normalizeGatePath));
+      app.use(stubPaymentGate(counter));
+      app.use((_req, res) => res.status(200).json({ ok: true }));
+    },
+    async (base) => {
+      for (const p of ["/feeds/weather-alerts?lat=1&lon=2", "/feeds/weather-alerts?", "/FEEDS/weather-alerts?lat=1", "//feeds/weather-alerts?lat=1", "/feeds//weather-alerts?x", "/feeds/weather-alerts/?lat=1", "/Feeds/Weather-Alerts/?lat=1",
+        // Backslash spellings @x402's route matcher folds to "/" (FD pass 1, L1).
+        "/feeds\\weather-alerts?lat=1", "/feeds/weather-alerts\\?lat=1", "/feeds/weather-alerts/\\?lat=1"]) {
+        // Raw request: fetch() drops a bare trailing "?" before sending.
+        const r = await rawPost(base, p);
+        assert.equal(r.status, 400, p);
+        assert.equal(r.headers["payment-required"], undefined, `${p}: no challenge`);
+        assert.deepEqual(JSON.parse(r.body), { error: "query_string_not_allowed" }, p);
+      }
+      assert.equal(counter.verify, 0, "the payment gate never ran for a query-string request");
+      const ok = await fetch(base + "/feeds/weather-alerts", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      assert.equal(ok.status, 402);
+      assert.equal(ok.headers.get("payment-required"), "challenge");
+      const other = await fetch(base + "/feeds/pkg-verdict?x=1", { method: "POST", body: "{}" });
+      assert.equal(other.status, 402, "other routes are untouched by this guard");
+    },
+  );
+});
+
+test("REV4 #3A / SEC F6-3: the 61st paid POST per IP per minute gets 429 with no verify and no upstream call", async () => {
+  assert.equal(WEATHER_ALERTS_PAID_LIMIT_PER_MIN, 60);
+  const counter = { verify: 0 };
+  let upstream = 0;
+  await withApp(
+    (app) => {
+      app.use(rateLimit(weatherAlertsPaidLimiterOptions((req: express.Request) => ipKeyGenerator(req.ip ?? "unknown"), normalizeGatePath)));
+      app.use(stubPaymentGate(counter));
+      app.use((_req, res) => {
+        upstream += 1;
+        res.status(200).json({ ok: true });
+      });
+    },
+    async (base) => {
+      const paid = { method: "POST", headers: { "content-type": "application/json", "payment-signature": "x" }, body: "{}" };
+      // Unpaid probes are not counted: 70 of them all reach the gate (402).
+      for (let i = 0; i < 70; i++) assert.equal((await fetch(base + "/feeds/weather-alerts", { method: "POST", body: "{}" })).status, 402);
+      // Paid POSTs to other routes are not counted.
+      for (let i = 0; i < 70; i++) assert.equal((await fetch(base + "/feeds/pkg-verdict", paid)).status, 200);
+      counter.verify = 0;
+      upstream = 0;
+      // 60 paid weather-alerts POSTs pass, across spellings the gate treats as the same route.
+      for (let i = 0; i < 60; i++) {
+        const p = ["/feeds/weather-alerts", "/FEEDS/weather-alerts", "//feeds/weather-alerts/"][i % 3];
+        assert.equal((await fetch(base + p, paid)).status, 200, `paid #${i + 1} ${p}`);
+      }
+      assert.equal(counter.verify, 60);
+      assert.equal(upstream, 60);
+      const r61 = await fetch(base + "/feeds/weather-alerts", paid);
+      assert.equal(r61.status, 429);
+      assert.deepEqual(await r61.json(), { error: "rate_limited" });
+      // X-PAYMENT (the v1 header name) counts too.
+      const xp = await fetch(base + "/FEEDS/weather-alerts", { method: "POST", headers: { "x-payment": "x" }, body: "{}" });
+      assert.equal(xp.status, 429);
+      assert.equal(counter.verify, 60, "no verify for the refused requests");
+      assert.equal(upstream, 60, "no upstream call for the refused requests");
+    },
+  );
+});
+
+test("index.ts: both guards are mounted on every path, after canonicalization and before the payment gate (SEC F6-2, F6-3)", () => {
+  const canon = index.indexOf("originalUrl = canonical;");
+  const guard = index.indexOf("app.use(weatherAlertsQueryGuard(normalizeGatePath));");
+  const limiter = index.indexOf("app.use(rateLimit(weatherAlertsPaidLimiterOptions(clientIpKey, normalizeGatePath)));");
+  const gate = index.indexOf('app.use((req, res, next) => {\n  if (req.method === "POST" && isPaidRoute(req)) {');
+  assert.ok(canon !== -1 && guard !== -1 && limiter !== -1 && gate !== -1, "all four anchors found");
+  assert.ok(canon < guard && guard < limiter && limiter < gate, "canonicalize → query guard → limiter → payment gate");
+});
+
+test("REV4 #5: weather-alerts' 402 declaration is no larger than the largest other POST oracle's", () => {
+  assert.match(index, /output: \{ example: challengeOutputExample\(feedId\) \}/);
+  assert.deepEqual(PAYMENT_CHALLENGE_OUTPUT_EXAMPLE["weather-alerts"], { feed: "weather-alerts" });
+  // Same arguments as index.ts getExtensions(feedId, true) (index.ts can't be
+  // imported: app.listen at import), measured in UTF-8 bytes as echoed.
+  const size = (id: string) =>
+    Buffer.byteLength(JSON.stringify(
+      declareDiscoveryExtension({
+        bodyType: "json",
+        input: ORACLE_REQUEST_EXAMPLES[id] ?? {},
+        inputSchema: ORACLE_REQUEST_SCHEMAS[id] ?? { properties: {} },
+        output: { example: challengeOutputExample(id) },
+      } as never),
+    ), "utf8");
+  const others = [...POST_ORACLES].filter((id) => id !== "weather-alerts").map(size);
+  const wa = size("weather-alerts");
+  assert.ok(others.length >= 5);
+  assert.ok(wa <= Math.max(...others), `weather-alerts declaration ${wa} B > largest other ${Math.max(...others)} B`);
+  // Every other oracle's challenge example is unchanged.
+  for (const id of POST_ORACLES) if (id !== "weather-alerts") assert.deepEqual(challengeOutputExample(id), ORACLE_RESPONSE_EXAMPLES[id] ?? { feed: id }, id);
 });

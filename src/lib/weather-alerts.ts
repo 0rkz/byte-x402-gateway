@@ -16,7 +16,13 @@
  * rule, never the value (the location is the caller's, plan rule 5).
  *
  * Pure (no imports) so tests can load it without index.ts's app.listen().
+ * index.ts mounts the middleware and limiter options built here, passing its
+ * own normalizeGatePath and clientIpKey in, so the tests exercise the exact
+ * functions the gateway runs (fix round 6, plan c3267c65, SEC F6-1 to F6-3).
  */
+
+/** The one path this module guards, in normalizeGatePath's canonical form. */
+export const WEATHER_ALERTS_PATH = "/feeds/weather-alerts";
 
 /** [latMin, latMax, lonMin, lonMax]. Generous on purpose: NWS /points (422
  *  no_nws_grid upstream) is the real arbiter. VI, Guam/CNMI and AS are left out
@@ -97,4 +103,133 @@ export function weatherAlertsErrorStatus(upstreamStatus: number, detail: string)
   if (upstreamStatus >= 500) return 502;
   if (upstreamStatus >= 400) return upstreamStatus;
   return 502;
+}
+
+// ── fix round 6 (REV4 review of PR #10; plan c3267c65; SEC 974414a6) ───────
+
+/** A relayed refusal code must look like one of the upstream's own fixed codes.
+ *  Strict on purpose: a foreign service answering on the upstream port must not
+ *  get arbitrary text in front of a buyer (REV4 #2). */
+const UPSTREAM_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+
+/** Fallback code when an upstream refusal is not one of its own fixed codes. */
+export const WEATHER_ALERTS_UPSTREAM_ERROR = "upstream_error";
+
+/**
+ * REV4 #2: the code a non-ok upstream response is relayed under, as `error` —
+ * the same field the gateway's own pre-check refusals use (ERROR_SCHEMA in
+ * openapi.ts), so `error === "out_of_coverage"` matches either source. The
+ * upstream's human `detail` is NOT relayed (new buyer-facing words would need
+ * LR); only the code, and only when it matches UPSTREAM_CODE_RE.
+ */
+export function weatherAlertsRefusalCode(rawBody: string): string {
+  try {
+    const body: unknown = JSON.parse(rawBody);
+    if (body !== null && typeof body === "object" && !Array.isArray(body)) {
+      const code = (body as Record<string, unknown>).error;
+      if (typeof code === "string" && UPSTREAM_CODE_RE.test(code)) return code;
+    }
+  } catch {
+    /* not JSON — fall through */
+  }
+  return WEATHER_ALERTS_UPSTREAM_ERROR;
+}
+
+/**
+ * REV4 #4 under SEC F6-1: why a 2xx upstream body must NOT be served (and so
+ * must not settle), or null when it may be. Checks claims, not the signature:
+ * the body must be `{answer: {feed: "weather-alerts", …}, attestation: {signer,
+ * signature, …}}` (alerts_geo.py query() and _sign_answer()), and the signer
+ * must equal the gateway's published WEATHER_ALERTS_SIGNER. The comparison is
+ * MANDATORY: with no signer configured the answer is refused (F6-1), so the
+ * feed cannot sell until the deploy step sets it. Returns a fixed class name
+ * only — never anything from the body (it holds the caller's point).
+ */
+export function weatherAlertsAnswerProblem(rawBody: string, expectedSigner: string | undefined): string | null {
+  let body: unknown;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return "not_json";
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return "not_an_object";
+  const { answer, attestation } = body as Record<string, unknown>;
+  if (answer === null || typeof answer !== "object" || Array.isArray(answer)) return "no_answer";
+  if ((answer as Record<string, unknown>).feed !== "weather-alerts") return "wrong_feed";
+  if (attestation === null || typeof attestation !== "object" || Array.isArray(attestation)) return "no_attestation";
+  const { signer, signature } = attestation as Record<string, unknown>;
+  if (typeof signer !== "string" || signer.length === 0) return "no_signer";
+  if (typeof signature !== "string" || signature.length === 0) return "no_signature";
+  if (typeof expectedSigner !== "string" || expectedSigner.length === 0) return "signer_not_configured";
+  if (signer.toLowerCase() !== expectedSigner.toLowerCase()) return "signer_mismatch";
+  return null;
+}
+
+/** Structural request/response shapes, so this module stays import-free. */
+interface GuardReq {
+  method: string;
+  path: string;
+  originalUrl: string;
+  headers: Record<string, string | string[] | undefined>;
+}
+interface GuardRes {
+  status(code: number): { json(body: unknown): unknown };
+}
+
+/** True iff this request targets the weather-alerts route under the gate's own
+ *  normalization (case, duplicate slashes, %2F, trailing slash), with "\" folded
+ *  to "/" first: @x402/core's route matcher folds backslashes (normalizePath in
+ *  core server/index.js), so `/feeds\weather-alerts` still gets a 402 challenge
+ *  whose resource.url is built from req.originalUrl (FD pass 1, L1). Folding
+ *  here only, not in normalizeGatePath, which is gateway-wide (F-GW4). */
+export function isWeatherAlertsPath(req: Pick<GuardReq, "path">, normalize: (p: string) => string): boolean {
+  return normalize(req.path.replace(/\\/g, "/")) === WEATHER_ALERTS_PATH;
+}
+
+/**
+ * REV4 #6 under SEC F6-2: refuse any request to the weather-alerts route whose
+ * raw URL carries a "?" — BEFORE the payment middleware, so no 402 challenge's
+ * resource.url (built from req.originalUrl) ever carries a query string, and so
+ * a point sent as ?lat=&lon= never reaches the facilitator. Raw "?" on purpose:
+ * a bare trailing "?" parses to an empty query. Fixed body; never echoes it.
+ */
+export function weatherAlertsQueryGuard(normalize: (p: string) => string) {
+  return (req: GuardReq, res: GuardRes, next: () => void): unknown => {
+    if (isWeatherAlertsPath(req, normalize) && req.originalUrl.includes("?")) {
+      return res.status(400).json({ error: "query_string_not_allowed" });
+    }
+    return next();
+  };
+}
+
+/** Paid requests per IP per minute on weather-alerts (founder GO, fix round 6:
+ *  "#3 option A at 60/min/IP"). Also a product limit: one paying caller can
+ *  make at most 1 query/s. */
+export const WEATHER_ALERTS_PAID_LIMIT_PER_MIN = 60;
+
+/** A POST to the weather-alerts route carrying an x402 payment header (either
+ *  name @x402 reads). Unpaid probes get a 402 and never reach NWS: not counted. */
+export function isWeatherAlertsPaidPost(req: GuardReq, normalize: (p: string) => string): boolean {
+  if (req.method !== "POST" || !isWeatherAlertsPath(req, normalize)) return false;
+  const h = req.headers;
+  return Boolean(h["payment-signature"] || h["x-payment"]);
+}
+
+/**
+ * REV4 #3 option A under SEC F6-3: options for an express-rate-limit limiter
+ * that index.ts mounts on every path BEFORE the payment middleware, keyed by
+ * the gateway's clientIpKey. Over the limit it answers 429 before verify, so
+ * nothing is charged and no NWS call is made. Bounds the NWS budget one IP can
+ * spend on verified-but-never-settled requests to 60 of NWS_RPS 5 × 60 = 300.
+ */
+export function weatherAlertsPaidLimiterOptions<K>(keyGenerator: K, normalize: (p: string) => string) {
+  return {
+    windowMs: 60_000,
+    limit: WEATHER_ALERTS_PAID_LIMIT_PER_MIN,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator,
+    skip: (req: GuardReq) => !isWeatherAlertsPaidPost(req, normalize),
+    message: { error: "rate_limited" },
+  };
 }

@@ -21,10 +21,17 @@ import { HTTPFacilitatorClient, type FacilitatorConfig } from "@x402/core/server
 import type { ResourceServerExtension } from "@x402/core/types";
 import { config, feedRegistry, DISCLAIMER_TEXT, networkInfo, FEED_LIVE_URL, FEED_STALE_AFTER_S } from "./lib/config.js";
 import { normalizeReceiptId, isValidReceiptId, mapUpstreamStatus } from "./lib/receipt-id.js";
-import { buildOpenApiDoc, ORACLE_REQUEST_SCHEMAS, ORACLE_REQUEST_EXAMPLES, ORACLE_RESPONSE_EXAMPLES } from "./lib/openapi.js";
+import { buildOpenApiDoc, ORACLE_REQUEST_SCHEMAS, ORACLE_REQUEST_EXAMPLES, challengeOutputExample } from "./lib/openapi.js";
 import { x402ManifestDescription, agentCardDescription, agentRegistrationDescription, pricingLogLine } from "./lib/pricing-copy.js";
 import { POST_ORACLES } from "./lib/post-oracles.js";
-import { weatherAlertsPreCheck, weatherAlertsErrorStatus } from "./lib/weather-alerts.js";
+import {
+  weatherAlertsPreCheck,
+  weatherAlertsErrorStatus,
+  weatherAlertsRefusalCode,
+  weatherAlertsAnswerProblem,
+  weatherAlertsQueryGuard,
+  weatherAlertsPaidLimiterOptions,
+} from "./lib/weather-alerts.js";
 import { fetchDefiYields } from "./feeds/defi.js";
 import { fetchFeedPayload } from "./feeds/generic.js";
 import {
@@ -211,6 +218,20 @@ app.use((req, _res, next) => {
   next();
 });
 
+// weather-alerts guards (fix round 6, plan c3267c65, SEC 974414a6). Both run on
+// EVERY path, after the canonicalization above and BEFORE the payment gate
+// below, and select the route by the gate's own normalizeGatePath (after
+// folding "\" to "/", as @x402's route matcher does — see isWeatherAlertsPath),
+// so the /FEEDS/, // and backslash spellings the gate treats as paid are covered.
+//   - REV4 #6 / SEC F6-2: a raw "?" on the weather-alerts route → 400, so no
+//     402 challenge's resource.url (built from req.originalUrl) carries a query
+//     and a point sent as ?lat=&lon= never reaches the facilitator.
+//   - REV4 #3 option A / SEC F6-3: at most 60 paid POSTs per IP per minute
+//     (clientIpKey), 429 before verify — nothing charged, no NWS call. Unpaid
+//     probes are not counted.
+app.use(weatherAlertsQueryGuard(normalizeGatePath));
+app.use(rateLimit(weatherAlertsPaidLimiterOptions(clientIpKey, normalizeGatePath)));
+
 // JSON body parsing for the POST oracle proxies. @x402/express documents that
 // it requires express.json(); without it req.body is undefined and every
 // oracle proxy silently forwarded `{}` upstream regardless of what the agent
@@ -392,7 +413,9 @@ function getExtensions(feedId: string, isPost: boolean): Record<string, unknown>
         // be populated and mutually consistent.
         input: ORACLE_REQUEST_EXAMPLES[feedId] ?? {},
         inputSchema: ORACLE_REQUEST_SCHEMAS[feedId] ?? { properties: {} },
-        output: { example: ORACLE_RESPONSE_EXAMPLES[feedId] ?? { feed: feedId } },
+        // challengeOutputExample: ORACLE_RESPONSE_EXAMPLES, except where a
+        // challenge-only stub keeps the echoed declaration small (REV4 #5).
+        output: { example: challengeOutputExample(feedId) },
       }),
       [SERVICE_METADATA_KEY]: serviceMetadata,
     };
@@ -2612,12 +2635,22 @@ app.post("/feeds/weather-alerts", async (req, res) => {
       signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS),
     });
     const text = await upstream.text();
-    if (upstream.ok) {
+    // REV4 #4 / SEC F6-1: a 2xx settles the payment, so only serve a body that
+    // is a weather-alerts answer signed by the published signer. The signer
+    // comparison is mandatory: with WEATHER_ALERTS_SIGNER unset this refuses
+    // (502, no settle). Logs the fixed class only — the body holds the point.
+    const problem = upstream.ok ? weatherAlertsAnswerProblem(text, ORACLE_SIGNERS["weather-alerts"]) : null;
+    if (upstream.ok && problem === null) {
       await sendAttestedRaw(res, text);
+    } else if (problem !== null) {
+      console.error(`[x402-gateway] weather-alerts upstream answer refused: ${problem}`);
+      res.status(502).json({ error: "upstream_invalid_answer" });
     } else {
       console.error(`[x402-gateway] upstream non-ok ${upstream.status}:`, String(text).slice(0, 500));
-      const detail = safeUpstreamDetail(text);
-      res.status(weatherAlertsErrorStatus(upstream.status, detail)).json({ error: "upstream error", detail });
+      // REV4 #2: relay the upstream's own code as `error` (the pre-check's
+      // field), never its human detail; anything off-pattern → upstream_error.
+      const code = weatherAlertsRefusalCode(text);
+      res.status(weatherAlertsErrorStatus(upstream.status, code)).json({ error: code });
     }
   } catch (err: any) {
     logProxyFailure("weather-alerts", err);

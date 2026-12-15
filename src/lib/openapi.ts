@@ -403,7 +403,12 @@ export const ORACLE_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = 
  *  EIP-712 receipt proves WHO SIGNED THE EXACT BYTES (authenticity +
  *  tamper-evidence) — never that the verdict/data is correct. Verdicts are
  *  screening signals, not legal advice. Feeds not listed fall back to the
- *  minimal `{ feed }` example in getExtensions(). */
+ *  minimal `{ feed }` example in getExtensions(). Served ONLY in the 402
+ *  declaration (via challengeOutputExample), not on /openapi.json. EXCEPTION
+ *  (fix round 6, REV4 #5): weather-alerts' challenge carries the `{ feed }` stub
+ *  from PAYMENT_CHALLENGE_OUTPUT_EXAMPLE, so its entry below (LR-pinned) is
+ *  currently served nowhere — kept, pinned, pending a founder/LR decision on
+ *  whether to publish it on /openapi.json (FD pass 1, M1). */
 export const ORACLE_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
   "sanctions-screen": {
     _note:
@@ -578,6 +583,23 @@ export const ORACLE_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> =
     },
   },
 };
+
+/** REV4 #5 (fix round 6, plan c3267c65): challenge-only output examples that
+ *  REPLACE a feed's ORACLE_RESPONSE_EXAMPLES entry in the 402 Bazaar
+ *  declaration. Clients echo the declaration inside their payment envelope, and
+ *  an oversized echo has failed CDP verify silently before (merchant-screen,
+ *  index.ts PAYMENT_CHALLENGE_DESCRIPTION note). weather-alerts' full excerpt put
+ *  its declaration at 3,913 B against 2,741 B for the next largest; the `{ feed }`
+ *  stub (the same fallback every unlisted oracle gets) brings it under that.
+ *  test/unit/weather-alerts.test.ts pins the size. */
+export const PAYMENT_CHALLENGE_OUTPUT_EXAMPLE: Record<string, Record<string, unknown>> = {
+  "weather-alerts": { feed: "weather-alerts" },
+};
+
+/** The output example getExtensions() puts in a POST oracle's 402 declaration. */
+export function challengeOutputExample(feedId: string): Record<string, unknown> {
+  return PAYMENT_CHALLENGE_OUTPUT_EXAMPLE[feedId] ?? ORACLE_RESPONSE_EXAMPLES[feedId] ?? { feed: feedId };
+}
 
 /** Per-feed x-payment-info block — price varies by expected payload size. */
 function paymentInfo(priceAtomic: string) {
