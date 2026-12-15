@@ -72,6 +72,7 @@ const UPSTREAM_FILE: Record<string, string> = {
   "runtime-eol": "data-feeds/runtime-eol/gate.py",
   "threat-intel": "data-feeds/threat-intel/gate.py",
   "regime-signal": "receipts/src/service/index.ts",
+  "weather-alerts": "data-feeds/weather/alerts_geo.py",
 };
 
 test("every POST oracle has exactly one body-attestation classification", () => {

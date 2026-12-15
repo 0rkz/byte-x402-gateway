@@ -313,6 +313,59 @@ export const ORACLE_REQUEST_SCHEMAS: Record<string, Record<string, unknown>> = {
     },
     required: ["asset", "h"],
   },
+  // weather-alerts — data-feeds/weather/alerts_geo.py parse_request(). The
+  // upstream rejects unknown keys (400), hence additionalProperties:false.
+  // Descriptions are DRAFT, for LR (outside-facing).
+  "weather-alerts": {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      lat: {
+        type: "number",
+        minimum: -90,
+        maximum: 90,
+        description: "Latitude (WGS84). Truncated toward zero to 4 decimals, the precision NWS resolves a point at. Sent in the body, never in the URL. v1 covers CONUS, Alaska, Hawaii and Puerto Rico; outside that, 400 out_of_coverage (not charged).",
+      },
+      lon: {
+        type: "number",
+        minimum: -180,
+        maximum: 180,
+        description: "Longitude (WGS84). Truncated toward zero to 4 decimals.",
+      },
+      hours: { type: "integer", minimum: 1, maximum: 48, default: 12, description: "Hours of hourly outlook to return (1-48)." },
+      min_severity: {
+        type: "string",
+        enum: ["Minor", "Moderate", "Severe", "Extreme"],
+        description: "Optional. Leave out alerts below this NWS severity; they are counted in alerts.filtered_out.",
+      },
+      events: {
+        type: "array",
+        minItems: 1,
+        maxItems: 20,
+        items: { type: "string", minLength: 1, maxLength: 64 },
+        description: "Optional. Only these NWS event names (case-insensitive exact match, e.g. \"Tornado Warning\"); others are counted in alerts.filtered_out.",
+      },
+      include_description: { type: "boolean", default: false, description: "Add the NWS description text (long) to each alert." },
+      include_non_actual: {
+        type: "boolean",
+        default: false,
+        description: "Keep NWS messages whose status is not Actual (Test, Exercise, ...) and Cancel messages. Left-out ones are counted in alerts.excluded_not_actual.",
+      },
+      units: { type: "string", enum: ["us", "si"], default: "us", description: "Units of the hourly outlook, as NWS returns them." },
+      triggers: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          temp_below: { type: "number" },
+          temp_above: { type: "number" },
+          pop_at_least: { type: "number", minimum: 0, maximum: 100 },
+          wind_at_least: { type: "number", minimum: 0 },
+        },
+        description: "Optional thresholds, in the request's units, checked over the outlook hours. Each one that trips is listed in `triggered` with its first hour and value.",
+      },
+    },
+    required: ["lat", "lon"],
+  },
 };
 
 /** Per-oracle EXAMPLE request body — a concrete, schema-valid payload an agent can
@@ -337,6 +390,7 @@ export const ORACLE_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = 
   "positioning-snapshot": { assets: ["BTC", "ETH"] },
   "cctp-attestation-latency": { chain: "base", path: "fast" },
   "regime-signal": { asset: "BTC", h: 4 },
+  "weather-alerts": { lat: 41.8781, lon: -87.6298, hours: 12, min_severity: "Moderate", triggers: { temp_below: 32 } },
 };
 
 /** Per-oracle EXAMPLE response excerpt → the Bazaar declaration's `output.example`
@@ -481,6 +535,40 @@ export const ORACLE_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> =
       observation_count: 27753,
       coverage: { status: "observed" },
       ruleset: "cctp-lat-v1",
+    },
+    attestation: {
+      payloadHash: "0x…",
+      signer: "0x…",
+      signature: "0x…",
+      domain: { name: "BYTE Library", version: "1", chainId: 421614 },
+    },
+  },
+  "weather-alerts": {
+    _note:
+      "Illustrative shape, not a real answer; values, hash and signature elided, " +
+      "most NWS properties trimmed. alerts.items[].nws carries NWS alert properties unchanged; " +
+      "everything else is computed by PayPerByte (see provenance.derived). The EIP-712 receipt " +
+      "proves who signed these bytes, not that a forecast or alert is correct.",
+    answer: {
+      feed: "weather-alerts",
+      v: 1,
+      point: { lat: 41.8781, lon: -87.6298, grid: "LOT/76,73" },
+      as_of: "…Z",
+      alerts: {
+        query: { result: "succeeded", snapshot_at: "…Z" },
+        count: 1,
+        filtered_out: 0,
+        excluded_not_actual: 0,
+        items: [
+          {
+            nws: { event: "Winter Storm Warning", severity: "Severe", status: "Actual", messageType: "Alert", senderName: "NWS Chicago IL" },
+            derived: { end_at: "…", end_at_from: "ends", record_url: "https://api.weather.gov/alerts/urn:oid:…", matched_by: "forecast_zone" },
+          },
+        ],
+      },
+      outlook: { updated: "…", units: "us", temp_unit: "F", hours: [{ t: "…", temp: 31, pop: 70, wind: "15 mph NW", sky: "Snow Likely" }] },
+      triggered: [{ rule: "temp_below", threshold: 32, first_at: "…", value: 31 }],
+      provenance: { source: "…", verbatim: ["…"], derived: ["…"] },
     },
     attestation: {
       payloadHash: "0x…",
@@ -1447,6 +1535,107 @@ const cctpAttestationLatencyResponseSchema = {
   required: ["answer"],
 };
 
+// weather-alerts — data-feeds/weather/alerts_geo.py AlertsGeo.answer().
+// Descriptions are DRAFT, for LR (outside-facing).
+const weatherAlertsAnswerSchema = {
+  type: "object",
+  properties: {
+    feed: { type: "string", enum: ["weather-alerts"] },
+    v: { type: "integer" },
+    point: {
+      type: "object",
+      description: "The point as queried (truncated to 4 decimals) and its NWS forecast grid (office/x,y).",
+      properties: { lat: { type: "number" }, lon: { type: "number" }, grid: { type: "string" } },
+    },
+    as_of: { type: "string", format: "date-time" },
+    alerts: {
+      type: "object",
+      properties: {
+        query: {
+          type: "object",
+          description:
+            "Describes the QUERY, not the weather: result \"succeeded\" means the point was matched against a national NWS alerts snapshot confirmed at snapshot_at, at most 90 s before the answer. With no snapshot that fresh the call is refused (503 alerts_unavailable), never answered with 0 items.",
+          properties: { result: { type: "string", enum: ["succeeded"] }, snapshot_at: { type: "string", format: "date-time" } },
+        },
+        count: { type: "integer" },
+        filtered_out: { type: "integer", description: "Matching alerts left out by your min_severity / events filters." },
+        excluded_not_actual: { type: "integer", description: "Matching non-Actual or Cancel messages left out (see include_non_actual)." },
+        items: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              nws: {
+                type: "object",
+                description:
+                  "NWS alert properties relayed unchanged, keys and values: id, status, messageType, event, severity, urgency, certainty, onset, ends, expires, headline, instruction, senderName; description when include_description is true.",
+              },
+              derived: {
+                type: "object",
+                description: "Computed by PayPerByte, not NWS.",
+                properties: {
+                  end_at: { type: ["string", "null"], description: "nws.ends, or nws.expires when ends is null (see end_at_from)." },
+                  end_at_from: { type: "string", enum: ["ends", "expires"] },
+                  record_url: { type: ["string", "null"], description: "The alert's api.weather.gov record." },
+                  matched_by: {
+                    type: "string",
+                    enum: ["polygon", "forecast_zone", "county", "fire_zone", "zone"],
+                    description: "How the alert reaches the point: its polygon when it has one, else its NWS zones.",
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    outlook: {
+      type: "object",
+      description: "Compacted from the NWS hourly forecast for the point's grid.",
+      properties: {
+        updated: { type: ["string", "null"] },
+        units: { type: "string", enum: ["us", "si"] },
+        temp_unit: { type: ["string", "null"] },
+        hours: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              t: { type: "string" },
+              temp: { type: ["number", "null"] },
+              pop: { type: ["number", "null"] },
+              wind: { type: "string" },
+              sky: { type: ["string", "null"] },
+            },
+          },
+        },
+      },
+    },
+    triggered: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          rule: { type: "string", enum: ["temp_below", "temp_above", "pop_at_least", "wind_at_least"] },
+          threshold: { type: "number" },
+          first_at: { type: "string" },
+          value: { type: "number" },
+        },
+      },
+    },
+    provenance: { type: "object", description: "Which parts are relayed from NWS unchanged and which are derived." },
+  },
+};
+
+const weatherAlertsResponseSchema = {
+  type: "object",
+  properties: {
+    answer: weatherAlertsAnswerSchema,
+    attestation: payloadAttestationSchema,
+  },
+  required: ["answer", "attestation"],
+};
+
 /** Per-feed typed response schema for the generic POST oracles — fills the
  *  previously-untyped shared `answer`. Feeds not listed fall back to the generic
  *  syncOracleResponseSchema. */
@@ -1457,6 +1646,7 @@ const ORACLE_RESPONSE_SCHEMAS: Record<string, object> = {
   "usc-statute": uscStatuteResponseSchema,
   "merchant-screen": merchantScreenResponseSchema,
   "cctp-attestation-latency": cctpAttestationLatencyResponseSchema,
+  "weather-alerts": weatherAlertsResponseSchema,
 };
 
 /** Build the POST operation for a request-response oracle feed. */

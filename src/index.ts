@@ -24,6 +24,7 @@ import { normalizeReceiptId, isValidReceiptId, mapUpstreamStatus } from "./lib/r
 import { buildOpenApiDoc, ORACLE_REQUEST_SCHEMAS, ORACLE_REQUEST_EXAMPLES, ORACLE_RESPONSE_EXAMPLES } from "./lib/openapi.js";
 import { x402ManifestDescription, agentCardDescription, agentRegistrationDescription, pricingLogLine } from "./lib/pricing-copy.js";
 import { POST_ORACLES } from "./lib/post-oracles.js";
+import { weatherAlertsPreCheck, weatherAlertsErrorStatus } from "./lib/weather-alerts.js";
 import { fetchDefiYields } from "./feeds/defi.js";
 import { fetchFeedPayload } from "./feeds/generic.js";
 import {
@@ -325,6 +326,8 @@ const FEED_TAGS: Record<string, string[]> = {
   "reasoning-verdict": ["payperbyte", "reasoning-verdict", "verify-before-act", "local-llm", "signed-verdict"],
   "merchant-screen": ["payperbyte", "merchant-screen", "storefront-risk", "clone-detect", "signed-verdict"],
   "cctp-attestation-latency": ["payperbyte", "cctp", "attestation-latency", "circle", "signed-measurement"],
+  // DRAFT, for LR (outside-facing Bazaar tags).
+  "weather-alerts": ["payperbyte", "weather-alerts", "nws-alerts", "point-forecast", "signed-answer"],
 };
 
 /** Tags for a feed's Bazaar row — curated when listed above, else derived from
@@ -411,6 +414,11 @@ function getExtensions(feedId: string, isPost: boolean): Record<string, unknown>
 // /.well-known/x402.json and agent.json unchanged; the challenge carries a
 // compact form that POINTS to it. Keep any entry here well under ~300 chars.
 const PAYMENT_CHALLENGE_DESCRIPTION: Record<string, string> = {
+  // DRAFT words, for LR (R8 outside-facing). Pinned by hash in
+  // test/unit/weather-alerts.test.ts so a change cannot slip past LR; deploy
+  // waits for LR. Compact form of the registry description, under 300 chars.
+  "weather-alerts":
+    "NWS alerts in force at one US point (lat/lon in the POST body), filtered to your severity/event specs, plus a compact hourly outlook and threshold trips. Alert fields relayed unchanged; EIP-712 signed (who signed, not correctness). Full: https://x402.payperbyte.io/feeds",
   // Wording: FD-drafted, founder-approved verbatim 2026-07-29 — both material
   // disclosures inline at the pay decision, pointer for the full text.
   "merchant-screen":
@@ -1053,6 +1061,13 @@ app.use((req, res, next) => {
       detail: `${slug}: ${detail}. See the request schema in GET /openapi.json or the 402 payment-required body.`,
     });
   }
+  // weather-alerts: lat/lon type + coverage-box check (plan rule 2). Still after
+  // the payment gate, so an unpaid probe gets its 402; a paid out-of-coverage
+  // point gets 400 → settlement cancelled, never charged. Never echoes the point.
+  if (slug === "weather-alerts") {
+    const refusal = weatherAlertsPreCheck(req.body);
+    if (refusal) return res.status(400).json(refusal);
+  }
   return next();
 });
 
@@ -1228,6 +1243,10 @@ const ORACLE_SIGNERS: Record<string, string> = Object.fromEntries(
       // and its receipt-signing address is safely read off its own /healthz
       // — same "no hardcoded fallback" discipline as every other entry here.
       ["regime-signal", process.env.REGIME_SIGNAL_SIGNER],
+      // weather-alerts: unset until the founder's deploy step reads the signer
+      // off byte-weather-alerts' own /healthz (:8103) — same "no hardcoded
+      // fallback" discipline as every other entry here.
+      ["weather-alerts", process.env.WEATHER_ALERTS_SIGNER],
     ] as [string, string | undefined][]
   ).filter((entry): entry is [string, string] => Boolean(entry[1])),
 );
@@ -2558,6 +2577,51 @@ app.post("/feeds/regime-signal", async (req, res) => {
   } catch (err: any) {
     logProxyFailure("regime-signal", err);
     res.status(502).json({ error: "regime-signal proxy failed", detail: proxyFailureDetail(err) });
+  }
+});
+
+/**
+ * weather-alerts — NWS alerts in force at one point, filtered to the caller's
+ * specs, + compact hourly outlook + threshold trips (data-feeds/weather/
+ * alerts_geo.py, POST /query). Plan ops/plans/PPB_UPGRADE_PLAN_2026-12-14.md
+ * (md5 93f8c3af) Part B §1.
+ * Body: { lat, lon, hours?, min_severity?, events?, include_description?,
+ *         include_non_actual?, units?, triggers? } — the location is in the
+ * BODY only, never the URL (the 402 resource.url is built from originalUrl).
+ * 200: { answer: { feed, v, point, as_of, alerts, outlook, triggered,
+ *        provenance }, attestation } — the upstream signs every 200 ("always").
+ *
+ * Forwarded BYTE-FOR-BYTE (sendAttestedRaw), same pattern as cctp above. One
+ * difference: the upstream's retryable 503s (alerts_unavailable = no fresh
+ * alerts snapshot, the no-silent-all-clear rule; outlook_unavailable;
+ * points_unavailable; upstream_busy) pass through as 503 instead of collapsing
+ * to 502, so a caller can tell "retry shortly" from an outage. 400/422 pass
+ * through as before. Every one of these is >= 400 → settlement cancelled.
+ * The upstream's error bodies carry fixed codes only, never the point, so the
+ * 500-char server-side log line below cannot hold a coordinate.
+ */
+app.post("/feeds/weather-alerts", async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const upstream = await fetch(`${config.weatherAlertsUrl}/query`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      // Bounded — a hung upstream must not hang the paying agent. Aborting
+      // throws into the catch below (502, settlement cancelled): FAIL CLOSED.
+      signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS),
+    });
+    const text = await upstream.text();
+    if (upstream.ok) {
+      await sendAttestedRaw(res, text);
+    } else {
+      console.error(`[x402-gateway] upstream non-ok ${upstream.status}:`, String(text).slice(0, 500));
+      const detail = safeUpstreamDetail(text);
+      res.status(weatherAlertsErrorStatus(upstream.status, detail)).json({ error: "upstream error", detail });
+    }
+  } catch (err: any) {
+    logProxyFailure("weather-alerts", err);
+    res.status(502).json({ error: "weather-alerts proxy failed", detail: proxyFailureDetail(err) });
   }
 });
 
