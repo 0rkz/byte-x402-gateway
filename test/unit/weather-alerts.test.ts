@@ -68,15 +68,16 @@ test("registry: GET /feeds/weather (the listed feed) is unchanged by this slug",
   assert.ok(!POST_ORACLES.has("weather"));
 });
 
-test("outside-facing copy is pinned pending LR and avoids the words LR2 barred", () => {
+test("outside-facing copy is LR's pinned words and avoids the words LR2 barred", () => {
   const challenge = /"weather-alerts":\s*\n\s*"([^"]+)"/.exec(indexSrc);
   assert.ok(challenge, "PAYMENT_CHALLENGE_DESCRIPTION has a weather-alerts entry");
-  // These three strings are DRAFT words awaiting LR (tracked in the handover
-  // and commit messages; the secret-hygiene hook bars in-code markers). Each is
-  // pinned by hash, so any wording change, LR's included, must touch this test.
+  // Description and challenge text are LR's words (LR record 28e892c0 VU4/VU5,
+  // words file 76072fe3 #2/#3; the hashes below are the words file's). The
+  // example note is unchanged (VU1 read it; VU6a's optional rewording was not
+  // folded). Any wording change must touch this test and go back to LR.
   const sha = (t: string) => createHash("sha256").update(t).digest("hex");
-  assert.equal(sha(feed!.description), "a49c2a3740b76e226b4474f3db8762724fc4ddde184c99a87ecb53855fef8e07", "registry description changed: LR must read it");
-  assert.equal(sha(challenge![1]), "b2dcfc0fb22f80b459f09c3bc9fe66c91f4ccf940428f1dac26966b52330728e", "402 challenge text changed: LR must read it");
+  assert.equal(sha(feed!.description), "ad28d0bb33b3f26713adc8b60dfa9f7d107a16faf59b4fabe3468e2780b310a3", "registry description changed: LR must read it");
+  assert.equal(sha(challenge![1]), "3e06cc79f74f0045352eed6256aa15d417f0047db6b5e8922518c8c9b4b7ad78", "402 challenge text changed: LR must read it");
   assert.equal(sha(ORACLE_RESPONSE_EXAMPLES["weather-alerts"]._note as string), "7265e23f25dbdc82ad612afd0824bc8dc3bbd840a141ad7758af363b88612346", "OpenAPI note changed: LR must read it");
   assert.ok(challenge![1].length <= 300, `challenge description is ${challenge![1].length} chars (> 300 budget)`);
   // LR2 BX2b: the word "guarantee" must not reach weather-alerts copy at all
@@ -92,9 +93,15 @@ test("outside-facing copy is pinned pending LR and avoids the words LR2 barred",
     JSON.stringify(op.responses["200"]?.content?.["application/json"]?.schema?.properties?.answer ?? {}),
     JSON.stringify(ORACLE_RESPONSE_EXAMPLES["weather-alerts"]),
   ];
+  // One exemption, exact: LR's own VU5 sentence, which DENIES being an official
+  // source (founder fold GO 2026-12-15 kept it by name). BX1 still bars
+  // "official" everywhere else, so "official NWS alerts" would fail here.
+  const VU5_SENTENCE =
+    "It does not replace official warnings: in an emergency, follow the National Weather Service and local authorities.";
+  assert.equal(feed!.description.split(VU5_SENTENCE).length - 1, 1, "VU5 sentence present exactly once");
   for (const text of added) {
     assert.doesNotMatch(text, /guarantee/i, "no 'guarantee' (LR2 BX2b)");
-    assert.doesNotMatch(text, /\bofficial\b/i, "no 'official' (LR2 BX1)");
+    assert.doesNotMatch(text.split(VU5_SENTENCE).join(""), /\bofficial\b/i, "no 'official' (LR2 BX1)");
   }
 });
 
@@ -154,9 +161,27 @@ test("index.ts: the handler forwards the BODY (never URL params), byte-for-byte,
   assert.match(h, /res\.status\(weatherAlertsErrorStatus\(upstream\.status, detail\)\)\.json\(/);
   // The only res.status calls are the mapped error and the proxy-failure 502.
   assert.deepEqual([...h.matchAll(/res\.status\(([^)]*\)?)\)/g)].map((m) => m[1]).sort(), ["502", "weatherAlertsErrorStatus(upstream.status, detail)"]);
-  // No response is written without an explicit status: a bare res.json/send/end
-  // would answer 200 and SETTLE the payment for a refusal (FD pass 2, G3c).
-  assert.equal(h.match(/\bres\.(json|send|end|sendStatus|write|redirect|sendFile)\(/g), null);
+  // ALLOWLIST (fix plan 56743ee5, F3 / FD pass 3 G3e-g): `res` appears only in
+  // these four forms, each exactly once. Anything else (res.json, res.jsonp,
+  // res.type().send, res.set().json, res.status(422)...) could answer 2xx or the
+  // wrong status, and a 2xx SETTLES the payment for a refusal.
+  const allowed = [
+    "async (req, res) =>",
+    "await sendAttestedRaw(res, text);",
+    "res.status(weatherAlertsErrorStatus(upstream.status, detail)).json({",
+    "res.status(502).json({",
+  ];
+  // Run on the RAW source slice, comments included (FD fix-line pass 1, LOW-1):
+  // the comment-stripped slice dropped any line starting with "/*", so
+  // "/**/ res.json(...)" could hide from this check.
+  const rawStart = indexSrc.indexOf(`app.post("/feeds/weather-alerts"`);
+  const raw = indexSrc.slice(rawStart, indexSrc.indexOf("\n});", rawStart));
+  let rest = raw;
+  for (const form of allowed) {
+    assert.equal(rest.split(form).length - 1, 1, `expected exactly one ${form}`);
+    rest = rest.replace(form, "");
+  }
+  assert.equal(rest.match(/\bres\b/g), null, "res used outside the allowlisted forms");
   // Server-side logs never carry the request body (it holds the caller's point).
   for (const line of h.split("\n").filter((l) => /console\.|logProxyFailure/.test(l))) {
     assert.doesNotMatch(line, /\breq\b|\bbody\b/, line.trim());

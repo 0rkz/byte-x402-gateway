@@ -610,12 +610,14 @@ export const feedRegistry: FeedMetadata[] = [
   // 2026-12-14 in-session (AskUserQuestion, decision D4), for this feed only.
   // A separate slug, so GET /feeds/weather and its Bazaar listing are
   // untouched. "civic" = the public-safety disclaimer category.
-  // DESCRIPTION IS DRAFT words, for LR (R8: outside-facing). Pinned by hash in
-  // test/unit/weather-alerts.test.ts; deploy waits for LR, who may replace it.
+  // DESCRIPTION: LR's words, verbatim (LR record 28e892c0 VU5 with VU3's memory
+  // wording, words file 76072fe3 #3; founder fold GO 2026-12-15, with the
+  // official-warnings sentence). Pinned by sha256 in
+  // test/unit/weather-alerts.test.ts; any change goes back to LR.
   customPricedFeed(
     "weather-alerts",
     "Weather Alerts at a Point",
-    "NWS alerts in force at one US point (CONUS, Alaska, Hawaii, Puerto Rico), filtered to the caller's minimum severity and event list, plus a compact hourly outlook and which of the caller's thresholds (temperature, precipitation chance, wind) trip and when. The location goes in the POST body, never the URL; it is sent to NWS for the grid lookup, its grid cell is held in memory for up to 24 h, and it is not logged. Alert objects under alerts.items[].nws are NWS properties relayed unchanged; everything else is computed by PayPerByte and listed in provenance.derived. Every answer is matched against a national alerts snapshot confirmed within the last 90 seconds, and with no fresh snapshot the call is refused (503, not charged). That is a freshness rule, not a promise that no alert is ever missed. The embedded EIP-712 PayloadAttestation proves which key signed these exact answer bytes, never that a forecast or alert is correct. Not affiliated with or endorsed by NOAA or the National Weather Service.",
+    "NWS alerts in force at one US point (CONUS, Alaska, Hawaii, Puerto Rico), filtered to the caller's minimum severity and event list, plus a compact hourly outlook taken from the NWS hourly forecast and which of the caller's thresholds (temperature, precipitation chance, wind) trip and when. The location goes in the POST body, never the URL; it is sent to NWS for the grid lookup, its grid cell stays in memory, where it can be reused for up to 24 h, and it is not logged. Alert objects under alerts.items[].nws are NWS properties relayed unchanged; everything else is computed by PayPerByte and listed in provenance.derived. Every answer is matched against a national alerts snapshot confirmed within the last 90 seconds, and with no fresh snapshot the call is refused (503, not charged). That is a freshness rule, not a promise that no alert is ever missed. The embedded EIP-712 PayloadAttestation proves which key signed these exact answer bytes, never that a forecast or alert is correct. It does not replace official warnings: in an emergency, follow the National Weather Service and local authorities. Not affiliated with or endorsed by NOAA or the National Weather Service.",
     "on-demand",
     2800,
     "civic",

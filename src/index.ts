@@ -414,11 +414,11 @@ function getExtensions(feedId: string, isPost: boolean): Record<string, unknown>
 // /.well-known/x402.json and agent.json unchanged; the challenge carries a
 // compact form that POINTS to it. Keep any entry here well under ~300 chars.
 const PAYMENT_CHALLENGE_DESCRIPTION: Record<string, string> = {
-  // DRAFT words, for LR (R8 outside-facing). Pinned by hash in
-  // test/unit/weather-alerts.test.ts so a change cannot slip past LR; deploy
-  // waits for LR. Compact form of the registry description, under 300 chars.
+  // LR's words, verbatim (LR record 28e892c0 VU4, words file 76072fe3 #2): the
+  // point's hand-off to NWS is disclosed at the pay decision. Pinned by sha256
+  // in test/unit/weather-alerts.test.ts; any change goes back to LR. 286 chars.
   "weather-alerts":
-    "NWS alerts in force at one US point (lat/lon in the POST body), filtered to your severity/event specs, plus a compact hourly outlook and threshold trips. Alert fields relayed unchanged; EIP-712 signed (who signed, not correctness). Full: https://x402.payperbyte.io/feeds",
+    "NWS alerts in force at one US point (lat/lon in the POST body, sent on to NWS), filtered to your severity/event specs, plus a compact hourly outlook and threshold trips. Relayed alert fields unchanged; EIP-712 signed (who signed, not correctness). Full: https://x402.payperbyte.io/feeds",
   // Wording: FD-drafted, founder-approved verbatim 2026-07-29 — both material
   // disclosures inline at the pay decision, pointer for the full text.
   "merchant-screen":
