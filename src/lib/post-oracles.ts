@@ -50,7 +50,7 @@ export const POST_ORACLES: ReadonlySet<string> = new Set([
  * the test pins each entry against that source when the checkout is present:
  *   always:       reasoning-verdict/server.py:224, runtime-eol/gate.py:282,
  *                 threat-intel/gate.py:300,
- *                 weather/alerts_geo.py:1088,1097 (/query handler; added 2026-12-14, branch
+ *                 weather/alerts_geo.py:1094,1103 (/query handler; added 2026-12-14, branch
  *                 feat/weather-alerts in data-feeds)
  *   when-enabled: address-reputation/server.py:80,361,384;
  *                 merchant-screen/server.py:82,347,371; pkg-verdict/server.py:78,310,333;
