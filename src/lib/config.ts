@@ -216,6 +216,16 @@ export const config = {
    * pin in deploy/base/.env.base-mainnet.
    */
   regimeSignalUrl: process.env.REGIME_SIGNAL_URL || "http://127.0.0.1:8102",
+  /**
+   * weather-alerts oracle URL — NWS alerts in force at one point + compact
+   * hourly outlook + caller thresholds (data-feeds/weather/alerts_geo.py,
+   * POST /query; template unit byte-weather-alerts.service, port 8103 — free
+   * on 2026-12-14). NOT exposed via cloudflared and must never be: its
+   * /query has no payment check of its own. The fallback matches the unit's
+   * port so an unset env cannot proxy this feed to a different service (the
+   * regime-signal 8098 lesson above); the deploy env pin is a founder step.
+   */
+  weatherAlertsUrl: process.env.WEATHER_ALERTS_URL || "http://127.0.0.1:8103",
 };
 
 /**
@@ -594,6 +604,24 @@ export const feedRegistry: FeedMetadata[] = [
     900,
     "financial",
     "20000",
+  ),
+  // weather-alerts — plan ops/plans/PPB_UPGRADE_PLAN_2026-12-14.md (md5
+  // 93f8c3af) Part B §1. PRICE: $0.10/call (100000 atomic) — founder GO
+  // 2026-12-14 in-session (AskUserQuestion, decision D4), for this feed only.
+  // A separate slug, so GET /feeds/weather and its Bazaar listing are
+  // untouched. "civic" = the public-safety disclaimer category.
+  // DESCRIPTION: LR's words, verbatim (LR record 28e892c0 VU5 with VU3's memory
+  // wording, words file 76072fe3 #3; founder fold GO 2026-12-15, with the
+  // official-warnings sentence). Pinned by sha256 in
+  // test/unit/weather-alerts.test.ts; any change goes back to LR.
+  customPricedFeed(
+    "weather-alerts",
+    "Weather Alerts at a Point",
+    "NWS alerts in force at one US point (CONUS, Alaska, Hawaii, Puerto Rico), filtered to the caller's minimum severity and event list, plus a compact hourly outlook taken from the NWS hourly forecast and which of the caller's thresholds (temperature, precipitation chance, wind) trip and when. Not every point in those areas is answered: a point for which NWS gives no usable forecast grid, or whose NWS forecast zone, county or fire weather zone is missing or unusable, as on open water and at some shoreline points, is refused (422, not charged). The location goes in the POST body, never the URL; it is sent to NWS for the grid lookup, its grid cell stays in memory, where it can be reused for up to 24 h, and it is not logged. Alert objects under alerts.items[].nws are NWS properties relayed unchanged; everything else is computed by PayPerByte and listed in provenance.derived. Every answer is matched against a national alerts snapshot confirmed within the last 90 seconds, and with no fresh snapshot the call is refused (503, not charged). That is a freshness rule, not a promise that no alert is ever missed. The embedded EIP-712 PayloadAttestation proves which key signed these exact answer bytes, never that a forecast or alert is correct. It does not replace official warnings: in an emergency, follow the National Weather Service and local authorities. Not affiliated with or endorsed by NOAA or the National Weather Service.",
+    "on-demand",
+    2800,
+    "civic",
+    "100000",
   ),
 ];
 

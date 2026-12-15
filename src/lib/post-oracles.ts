@@ -25,6 +25,7 @@ export const POST_ORACLES: ReadonlySet<string> = new Set([
   "merchant-screen",
   "cctp-attestation-latency",
   "regime-signal",
+  "weather-alerts",
 ]);
 
 /**
@@ -48,7 +49,9 @@ export const POST_ORACLES: ReadonlySet<string> = new Set([
  * Verified from upstream code 2026-10-07 (~/byte/data-feeds, ~/byte/receipts) —
  * the test pins each entry against that source when the checkout is present:
  *   always:       reasoning-verdict/server.py:224, runtime-eol/gate.py:282,
- *                 threat-intel/gate.py:300
+ *                 threat-intel/gate.py:300,
+ *                 weather/alerts_geo.py:1094,1103 (/query handler; added 2026-12-14, branch
+ *                 feat/weather-alerts in data-feeds)
  *   when-enabled: address-reputation/server.py:80,361,384;
  *                 merchant-screen/server.py:82,347,371; pkg-verdict/server.py:78,310,333;
  *                 sanctions-screen/server.py:82,354,377;
@@ -69,6 +72,7 @@ export const ORACLE_BODY_ATTESTATION: Readonly<Record<string, BodyAttestation>> 
   "merchant-screen": "when-enabled",
   "cctp-attestation-latency": "when-enabled",
   "regime-signal": "receipt-after-settlement",
+  "weather-alerts": "always",
 };
 
 /** Free lookup route for a receipt-after-settlement oracle's DeliveryReceipt (index.ts app.get). */

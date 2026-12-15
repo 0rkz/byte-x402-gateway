@@ -72,7 +72,52 @@ const UPSTREAM_FILE: Record<string, string> = {
   "runtime-eol": "data-feeds/runtime-eol/gate.py",
   "threat-intel": "data-feeds/threat-intel/gate.py",
   "regime-signal": "receipts/src/service/index.ts",
+  "weather-alerts": "data-feeds/weather/alerts_geo.py",
 };
+
+/**
+ * Per-file skip (fix round 6, REV4 #1): an oracle's upstream file can be absent
+ * from a checkout that has the data-feeds dir — weather/alerts_geo.py is not on
+ * data-feeds main until that PR merges, and the main ~/byte checkout runs these
+ * tests. Skip that one entry, loudly; never read it unguarded (ENOENT). A skip
+ * is not a pass: P0.4 requires 0 skipped at the worktree upstream root.
+ *
+ * Fix round 7 (REV6 #4): only ids on FILE_SKIP_ALLOWED may skip on a missing
+ * file. Any other oracle whose file is missing is NOT skipped: its tests run
+ * and fail, and the existence test below names it, so a renamed or deleted
+ * upstream file can never turn the attestation pin green. Follow-up (SEC
+ * S7-5): remove "weather-alerts" once data-feeds PR #1 is on main.
+ */
+const FILE_SKIP_ALLOWED: ReadonlySet<string> = new Set(["weather-alerts"]);
+
+function fileSkipFor(id: string, root: string, exists: (p: string) => boolean, rootSkip: string | false): string | false {
+  if (rootSkip) return rootSkip;
+  const f = resolve(root, UPSTREAM_FILE[id]);
+  if (exists(f) || !FILE_SKIP_ALLOWED.has(id)) return false;
+  return `${id}: upstream file not found at ${f} (set BYTE_UPSTREAM_ROOT)`;
+}
+
+function fileSkip(id: string): string | false {
+  return fileSkipFor(id, upstreamRoot, existsSync, upstreamSkip);
+}
+
+test("REV6 #4: only the allowlist may skip on a missing upstream file; any other id runs (and fails)", () => {
+  assert.deepEqual([...FILE_SKIP_ALLOWED], ["weather-alerts"]);
+  const missing = () => false;
+  assert.match(String(fileSkipFor("weather-alerts", "/nonexistent", missing, false)), /weather-alerts: upstream file not found/);
+  for (const id of Object.keys(UPSTREAM_FILE).filter((i) => !FILE_SKIP_ALLOWED.has(i))) {
+    assert.equal(fileSkipFor(id, "/nonexistent", missing, false), false, `${id} must not skip on a missing file`);
+  }
+  assert.equal(fileSkipFor("threat-intel", "/nonexistent", () => true, false), false);
+  assert.equal(fileSkipFor("threat-intel", "/nonexistent", missing, "no checkout"), "no checkout");
+});
+
+test("REV6 #4: every upstream file outside the allowlist exists", { skip: upstreamSkip }, () => {
+  const absent = Object.keys(UPSTREAM_FILE).filter(
+    (id) => !FILE_SKIP_ALLOWED.has(id) && !existsSync(resolve(upstreamRoot, UPSTREAM_FILE[id])),
+  );
+  assert.deepEqual(absent, [], `upstream files missing under ${upstreamRoot}: ${absent.join(", ")}`);
+});
 
 test("every POST oracle has exactly one body-attestation classification", () => {
   assert.deepEqual(sorted(Object.keys(ORACLE_BODY_ATTESTATION)), sorted(POST_ORACLES));
@@ -113,24 +158,24 @@ test("gateway: regime-signal forwards no payment context; /proof/:id route and r
   assert.equal(RECEIPT_PROOF_ROUTE, "GET /proof/{id}");
 });
 
-test("upstream: 'always' oracles sign every 200 body unconditionally", { skip: upstreamSkip }, () => {
-  for (const id of ofKind("always")) {
+for (const id of ofKind("always")) {
+  test(`upstream: 'always' oracle ${id} signs every 200 body unconditionally`, { skip: fileSkip(id) }, () => {
     const src = read(resolve(upstreamRoot, UPSTREAM_FILE[id]));
     assert.match(src, /\["attestation"\] = _sign_answer\(/, `${id}: unconditional attestation assignment`);
     assert.doesNotMatch(src, /SIGN_RESPONSE_ENABLED/, `${id}: must have no signing on/off flag`);
-  }
-});
+  });
+}
 
-test("upstream: 'when-enabled' oracles sign only behind a default-off flag and omit the field otherwise", { skip: upstreamSkip }, () => {
-  for (const id of ofKind("when-enabled")) {
+for (const id of ofKind("when-enabled")) {
+  test(`upstream: 'when-enabled' oracle ${id} signs only behind a default-off flag and omits the field otherwise`, { skip: fileSkip(id) }, () => {
     const src = read(resolve(upstreamRoot, UPSTREAM_FILE[id]));
     assert.match(src, /_SIGN_RESPONSE", "0"\) == "1"/, `${id}: default-off flag`);
     assert.match(src, /_sign_answer\([^)]*\)\s*if SIGN_RESPONSE_ENABLED\s*else None/, `${id}: conditional sign`);
     assert.match(src, /if attestation is not None:/, `${id}: field omitted when unsigned`);
-  }
-});
+  });
+}
 
-test("upstream: regime-signal answers receipt: null without a verified payment context", { skip: upstreamSkip }, () => {
+test("upstream: regime-signal answers receipt: null without a verified payment context", { skip: fileSkip("regime-signal") }, () => {
   const src = read(resolve(upstreamRoot, UPSTREAM_FILE["regime-signal"]));
   assert.match(src, /req\.header\("X-BYTE-PAYMENT-CONTEXT"\)/);
   assert.match(src, /if \(!verification\.ok\) \{\s*res\.json\(\{ signal, receipt: null, receipt_reason: verification\.reason \}\);/);
