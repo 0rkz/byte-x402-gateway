@@ -74,7 +74,6 @@ export function weatherAlertsPreCheck(body: unknown): PreCheckRefusal | null {
   if (!inWeatherAlertsCoverage(trunc4(lat), trunc4(lon))) {
     return {
       error: "out_of_coverage",
-      // DRAFT wording, for LR (outside-facing).
       detail: "weather-alerts v1 covers the US: CONUS, Alaska, Hawaii, Puerto Rico",
     };
   }
@@ -160,9 +159,22 @@ export function weatherAlertsAnswerProblem(rawBody: string, expectedSigner: stri
   const { signer, signature } = attestation as Record<string, unknown>;
   if (typeof signer !== "string" || signer.length === 0) return "no_signer";
   if (typeof signature !== "string" || signature.length === 0) return "no_signature";
-  if (typeof expectedSigner !== "string" || expectedSigner.length === 0) return "signer_not_configured";
+  if (!weatherAlertsSignerConfigured(expectedSigner)) return "signer_not_configured";
   if (signer.toLowerCase() !== expectedSigner.toLowerCase()) return "signer_mismatch";
   return null;
+}
+
+/** The refusal code when no signer is published (LR record WQ, W2): served as
+ *  503 with exactly `{"error": "signer_not_configured"}`, no detail. */
+export const WEATHER_ALERTS_SIGNER_NOT_CONFIGURED = "signer_not_configured";
+
+/** True iff a published weather-alerts signer is configured (fix round 7,
+ *  REV6 #2): a 0x-prefixed 20-byte hex address (FD pass 1, L4 — a blank or
+ *  malformed value counts as not configured, and gets the boot warning). The
+ *  handler checks it BEFORE the upstream call, and weatherAlertsAnswerProblem
+ *  checks it again after (F6-1), on the same value. */
+export function weatherAlertsSignerConfigured(signer: unknown): signer is string {
+  return typeof signer === "string" && /^0x[0-9a-fA-F]{40}$/.test(signer);
 }
 
 /** Structural request/response shapes, so this module stays import-free. */
@@ -174,6 +186,7 @@ interface GuardReq {
 }
 interface GuardRes {
   status(code: number): { json(body: unknown): unknown };
+  setHeader(name: string, value: string): unknown;
 }
 
 /** True iff this request targets the weather-alerts route under the gate's own
@@ -192,12 +205,28 @@ export function isWeatherAlertsPath(req: Pick<GuardReq, "path">, normalize: (p: 
  * resource.url (built from req.originalUrl) ever carries a query string, and so
  * a point sent as ?lat=&lon= never reaches the facilitator. Raw "?" on purpose:
  * a bare trailing "?" parses to an empty query. Fixed body; never echoes it.
+ * Fix round 7 (REV6 #1): a raw "#" is refused the same way, with the same
+ * body (LR WQ W1): a client that sends a fragment unstripped would otherwise
+ * put the point in resource.url. "%23" is a path byte, not a fragment.
  */
 export function weatherAlertsQueryGuard(normalize: (p: string) => string) {
   return (req: GuardReq, res: GuardRes, next: () => void): unknown => {
-    if (isWeatherAlertsPath(req, normalize) && req.originalUrl.includes("?")) {
+    if (isWeatherAlertsPath(req, normalize) && /[?#]/.test(req.originalUrl)) {
       return res.status(400).json({ error: "query_string_not_allowed" });
     }
+    return next();
+  };
+}
+
+/**
+ * Fix round 7 (REV6 #7): `Cache-Control: no-store` on every response of the
+ * weather-alerts route — the answer embeds the caller's point and every query
+ * shares one URL. Mounted before the query guard and the paid limiter, so
+ * their 400 and 429 carry it too.
+ */
+export function weatherAlertsNoStore(normalize: (p: string) => string) {
+  return (req: GuardReq, res: GuardRes, next: () => void): unknown => {
+    if (isWeatherAlertsPath(req, normalize)) res.setHeader("Cache-Control", "no-store");
     return next();
   };
 }

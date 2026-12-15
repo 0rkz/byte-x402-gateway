@@ -31,6 +31,9 @@ import {
   weatherAlertsAnswerProblem,
   weatherAlertsQueryGuard,
   weatherAlertsPaidLimiterOptions,
+  weatherAlertsNoStore,
+  weatherAlertsSignerConfigured,
+  WEATHER_ALERTS_SIGNER_NOT_CONFIGURED,
 } from "./lib/weather-alerts.js";
 import { fetchDefiYields } from "./feeds/defi.js";
 import { fetchFeedPayload } from "./feeds/generic.js";
@@ -151,6 +154,12 @@ const receiptsLimiter = rateLimit({
 // no CORS headers on its next preflight too (the CORS middleware never runs
 // for it) — an accepted tradeoff at 300 req/min, where real single-client
 // traffic essentially never gets close.
+// Fix round 7 (REV6 #7; FD pass 1, L5): Cache-Control: no-store on EVERY
+// response of the weather-alerts route — mounted first, so the global
+// limiter's 429, the CORS preflight 204, the guards' 400/429, the 402 and the
+// handler's answers all carry it (the answer embeds the caller's point and
+// every query shares one URL).
+app.use(weatherAlertsNoStore(normalizeGatePath));
 app.use(generalLimiter);
 
 // ── CORS (browser preflight + x402 header exposure) ────────────────────────
@@ -223,9 +232,12 @@ app.use((req, _res, next) => {
 // below, and select the route by the gate's own normalizeGatePath (after
 // folding "\" to "/", as @x402's route matcher does — see isWeatherAlertsPath),
 // so the /FEEDS/, // and backslash spellings the gate treats as paid are covered.
+//   - Fix round 7 (REV6 #7): Cache-Control: no-store is set earlier, before the
+//     global limiter (see there), so every response of the route carries it.
 //   - REV4 #6 / SEC F6-2: a raw "?" on the weather-alerts route → 400, so no
 //     402 challenge's resource.url (built from req.originalUrl) carries a query
-//     and a point sent as ?lat=&lon= never reaches the facilitator.
+//     and a point sent as ?lat=&lon= never reaches the facilitator. Fix round 7
+//     (REV6 #1): a raw "#" too, with the same body.
 //   - REV4 #3 option A / SEC F6-3: at most 60 paid POSTs per IP per minute
 //     (clientIpKey), 429 before verify — nothing charged, no NWS call. Unpaid
 //     probes are not counted.
@@ -347,7 +359,6 @@ const FEED_TAGS: Record<string, string[]> = {
   "reasoning-verdict": ["payperbyte", "reasoning-verdict", "verify-before-act", "local-llm", "signed-verdict"],
   "merchant-screen": ["payperbyte", "merchant-screen", "storefront-risk", "clone-detect", "signed-verdict"],
   "cctp-attestation-latency": ["payperbyte", "cctp", "attestation-latency", "circle", "signed-measurement"],
-  // DRAFT, for LR (outside-facing Bazaar tags).
   "weather-alerts": ["payperbyte", "weather-alerts", "nws-alerts", "point-forecast", "signed-answer"],
 };
 
@@ -1266,13 +1277,22 @@ const ORACLE_SIGNERS: Record<string, string> = Object.fromEntries(
       // and its receipt-signing address is safely read off its own /healthz
       // — same "no hardcoded fallback" discipline as every other entry here.
       ["regime-signal", process.env.REGIME_SIGNAL_SIGNER],
-      // weather-alerts: unset until the founder's deploy step reads the signer
-      // off byte-weather-alerts' own /healthz (:8103) — same "no hardcoded
-      // fallback" discipline as every other entry here.
+      // weather-alerts: NOT advisory, unlike regime-signal above. The handler
+      // serves only an answer naming this signer (F6-1), and with it unset it
+      // refuses before any upstream call: 503 signer_not_configured (fix
+      // round 7, REV6 #2; LR WQ W2). Unset until the founder's deploy step
+      // sets the address the founder supplies (runbook F0) — same "no
+      // hardcoded fallback" discipline as every other entry here.
       ["weather-alerts", process.env.WEATHER_ALERTS_SIGNER],
     ] as [string, string | undefined][]
   ).filter((entry): entry is [string, string] => Boolean(entry[1])),
 );
+// Said once at boot (REV6 #2): an unset signer is otherwise silent until a call.
+if (!weatherAlertsSignerConfigured(ORACLE_SIGNERS["weather-alerts"])) {
+  console.warn(
+    "[x402-gateway] weather-alerts: WEATHER_ALERTS_SIGNER is not set to an address; every paid call is refused with 503 signer_not_configured",
+  );
+}
 
 function attestationReceiptBlock() {
   if (!attestationEnabled()) return undefined;
@@ -1386,7 +1406,9 @@ function attestationReceiptBlock() {
         "`oracle` verify recipe above isn't just checking a response against itself. A feed " +
         "id absent from `signers` (an oracle whose address isn't configured yet) still embeds " +
         "its own `attestation.signer` in the body — verifiable for tamper-evidence, just not " +
-        "yet pinnable against an independent expected value.",
+        "yet pinnable against an independent expected value. " +
+        // LR record WP, WP5 (byte-exact, sha256 8aa90ee2…; fix round 7 G9).
+        "weather-alerts is the exception: while its signer is not configured it serves no answer; a call that would have been answered is refused with 503 signer_not_configured.",
       signers: {
         ...Object.fromEntries(
           feedRegistry
@@ -2620,11 +2642,19 @@ app.post("/feeds/regime-signal", async (req, res) => {
  * points_unavailable; upstream_busy) pass through as 503 instead of collapsing
  * to 502, so a caller can tell "retry shortly" from an outage. 400/422 pass
  * through as before. Every one of these is >= 400 → settlement cancelled.
- * The upstream's error bodies carry fixed codes only, never the point, so the
- * 500-char server-side log line below cannot hold a coordinate.
+ * The server-side log line for a refusal holds the status and the relayed
+ * code only, never the upstream body (fix round 7, REV6 #3).
  */
 app.post("/feeds/weather-alerts", async (req, res) => {
   try {
+    // Fix round 7 (REV6 #2; SEC S7-4; LR WQ W2): with no published signer no
+    // answer could be served, so refuse BEFORE the upstream call: the point
+    // never leaves the gateway and no NWS leg is spent. >= 400: no settle.
+    const signer = ORACLE_SIGNERS["weather-alerts"];
+    if (!weatherAlertsSignerConfigured(signer)) {
+      res.status(503).json({ error: WEATHER_ALERTS_SIGNER_NOT_CONFIGURED });
+      return;
+    }
     const body = req.body ?? {};
     const upstream = await fetch(`${config.weatherAlertsUrl}/query`, {
       method: "POST",
@@ -2633,23 +2663,28 @@ app.post("/feeds/weather-alerts", async (req, res) => {
       // Bounded — a hung upstream must not hang the paying agent. Aborting
       // throws into the catch below (502, settlement cancelled): FAIL CLOSED.
       signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS),
+      // Never follow a 3xx (fix round 7, REV6 #6): a redirect would re-POST
+      // the caller's point to the Location target. A redirect throws into
+      // the catch below (502, settlement cancelled).
+      redirect: "error",
     });
     const text = await upstream.text();
     // REV4 #4 / SEC F6-1: a 2xx settles the payment, so only serve a body that
-    // is a weather-alerts answer signed by the published signer. The signer
-    // comparison is mandatory: with WEATHER_ALERTS_SIGNER unset this refuses
-    // (502, no settle). Logs the fixed class only — the body holds the point.
-    const problem = upstream.ok ? weatherAlertsAnswerProblem(text, ORACLE_SIGNERS["weather-alerts"]) : null;
+    // is a weather-alerts answer that claims the published signer (claims
+    // only: the gateway does not recover the EIP-712 signature; the buyer's
+    // recipe does). The comparison stays mandatory after the pre-fetch check
+    // above (502, no settle). Logs the fixed class only — the body holds the point.
+    const problem = upstream.ok ? weatherAlertsAnswerProblem(text, signer) : null;
     if (upstream.ok && problem === null) {
       await sendAttestedRaw(res, text);
     } else if (problem !== null) {
       console.error(`[x402-gateway] weather-alerts upstream answer refused: ${problem}`);
       res.status(502).json({ error: "upstream_invalid_answer" });
     } else {
-      console.error(`[x402-gateway] upstream non-ok ${upstream.status}:`, String(text).slice(0, 500));
       // REV4 #2: relay the upstream's own code as `error` (the pre-check's
       // field), never its human detail; anything off-pattern → upstream_error.
       const code = weatherAlertsRefusalCode(text);
+      console.error(`[x402-gateway] weather-alerts upstream non-ok ${upstream.status}: ${code}`);
       res.status(weatherAlertsErrorStatus(upstream.status, code)).json({ error: code });
     }
   } catch (err: any) {

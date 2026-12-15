@@ -315,7 +315,6 @@ export const ORACLE_REQUEST_SCHEMAS: Record<string, Record<string, unknown>> = {
   },
   // weather-alerts — data-feeds/weather/alerts_geo.py parse_request(). The
   // upstream rejects unknown keys (400), hence additionalProperties:false.
-  // Descriptions are DRAFT, for LR (outside-facing).
   "weather-alerts": {
     type: "object",
     additionalProperties: false,
@@ -324,7 +323,7 @@ export const ORACLE_REQUEST_SCHEMAS: Record<string, Record<string, unknown>> = {
         type: "number",
         minimum: -90,
         maximum: 90,
-        description: "Latitude (WGS84). Truncated toward zero to 4 decimals, the precision NWS resolves a point at. Sent in the body, never in the URL. v1 covers CONUS, Alaska, Hawaii and Puerto Rico; outside that, 400 out_of_coverage (not charged).",
+        description: "Latitude (WGS84). Truncated toward zero to 4 decimals, the precision NWS resolves a point at. Sent in the body, never in the URL. v1 covers CONUS, Alaska, Hawaii and Puerto Rico; outside that, 400 out_of_coverage. Inside it, a point is refused where NWS gives it no usable forecast grid (422 no_nws_grid) or where its NWS forecast zone, county or fire weather zone is missing or unusable (422 no_nws_zones), as on open water and at some shoreline points. None of these is charged.",
       },
       lon: {
         type: "number",
@@ -1558,7 +1557,6 @@ const cctpAttestationLatencyResponseSchema = {
 };
 
 // weather-alerts — data-feeds/weather/alerts_geo.py AlertsGeo.answer().
-// Descriptions are DRAFT, for LR (outside-facing).
 const weatherAlertsAnswerSchema = {
   type: "object",
   properties: {

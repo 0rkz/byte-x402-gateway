@@ -81,12 +81,43 @@ const UPSTREAM_FILE: Record<string, string> = {
  * data-feeds main until that PR merges, and the main ~/byte checkout runs these
  * tests. Skip that one entry, loudly; never read it unguarded (ENOENT). A skip
  * is not a pass: P0.4 requires 0 skipped at the worktree upstream root.
+ *
+ * Fix round 7 (REV6 #4): only ids on FILE_SKIP_ALLOWED may skip on a missing
+ * file. Any other oracle whose file is missing is NOT skipped: its tests run
+ * and fail, and the existence test below names it, so a renamed or deleted
+ * upstream file can never turn the attestation pin green. Follow-up (SEC
+ * S7-5): remove "weather-alerts" once data-feeds PR #1 is on main.
  */
-function fileSkip(id: string): string | false {
-  if (upstreamSkip) return upstreamSkip;
-  const f = resolve(upstreamRoot, UPSTREAM_FILE[id]);
-  return existsSync(f) ? false : `${id}: upstream file not found at ${f} (set BYTE_UPSTREAM_ROOT)`;
+const FILE_SKIP_ALLOWED: ReadonlySet<string> = new Set(["weather-alerts"]);
+
+function fileSkipFor(id: string, root: string, exists: (p: string) => boolean, rootSkip: string | false): string | false {
+  if (rootSkip) return rootSkip;
+  const f = resolve(root, UPSTREAM_FILE[id]);
+  if (exists(f) || !FILE_SKIP_ALLOWED.has(id)) return false;
+  return `${id}: upstream file not found at ${f} (set BYTE_UPSTREAM_ROOT)`;
 }
+
+function fileSkip(id: string): string | false {
+  return fileSkipFor(id, upstreamRoot, existsSync, upstreamSkip);
+}
+
+test("REV6 #4: only the allowlist may skip on a missing upstream file; any other id runs (and fails)", () => {
+  assert.deepEqual([...FILE_SKIP_ALLOWED], ["weather-alerts"]);
+  const missing = () => false;
+  assert.match(String(fileSkipFor("weather-alerts", "/nonexistent", missing, false)), /weather-alerts: upstream file not found/);
+  for (const id of Object.keys(UPSTREAM_FILE).filter((i) => !FILE_SKIP_ALLOWED.has(i))) {
+    assert.equal(fileSkipFor(id, "/nonexistent", missing, false), false, `${id} must not skip on a missing file`);
+  }
+  assert.equal(fileSkipFor("threat-intel", "/nonexistent", () => true, false), false);
+  assert.equal(fileSkipFor("threat-intel", "/nonexistent", missing, "no checkout"), "no checkout");
+});
+
+test("REV6 #4: every upstream file outside the allowlist exists", { skip: upstreamSkip }, () => {
+  const absent = Object.keys(UPSTREAM_FILE).filter(
+    (id) => !FILE_SKIP_ALLOWED.has(id) && !existsSync(resolve(upstreamRoot, UPSTREAM_FILE[id])),
+  );
+  assert.deepEqual(absent, [], `upstream files missing under ${upstreamRoot}: ${absent.join(", ")}`);
+});
 
 test("every POST oracle has exactly one body-attestation classification", () => {
   assert.deepEqual(sorted(Object.keys(ORACLE_BODY_ATTESTATION)), sorted(POST_ORACLES));
